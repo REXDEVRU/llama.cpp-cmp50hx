@@ -251,6 +251,11 @@ llama_context::llama_context(
 
     cparams.ctx_other = nullptr;
 
+    const char * share_env = std::getenv("LLAMA_SM75_MTP_SHARED_COMPUTE");
+    if (share_env && strcmp(share_env, "1") == 0 && params.ctx_other &&
+            cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && model.arch == LLM_ARCH_QWEN35 && cparams.n_seq_max == 1) {
+        compute_source = params.ctx_other;
+    }
     // kept for every architecture, cparams.ctx_other only for the ones that read the parent's state
     ctx_parent = params.ctx_other;
 
@@ -701,6 +706,7 @@ llama_context::llama_context(
 }
 
 llama_context::~llama_context() {
+    auto compute_lock = lock_compute();
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
@@ -737,6 +743,25 @@ llama_context::~llama_context() {
         }
     }
     ggml_opt_free(opt_ctx);
+    if (compute_share) {
+        compute_share->active = nullptr;
+        for (auto & context : compute_share->contexts) {
+            if (context == this) context = nullptr;
+        }
+        sched.reset();
+    }
+}
+
+std::unique_lock<std::recursive_mutex> llama_context::lock_compute() {
+    if (!compute_share) {
+        return {};
+    }
+    std::unique_lock<std::recursive_mutex> lock(compute_share->mutex);
+    if (compute_share->active && compute_share->active != this) {
+        compute_share->active->synchronize();
+    }
+    compute_share->active = this;
+    return lock;
 }
 
 bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs) {
@@ -974,7 +999,8 @@ bool llama_context::sched_shareable() const {
 // time as it, so it can allocate its graphs in the compute buffers of the parent
 llama_context * llama_context::sched_shared_parent() const {
     llama_context * parent = ctx_parent;
-    if (parent == nullptr) {
+    // A caller explicitly choosing the legacy single-device MTP path manages its own lifetime.
+    if (parent == nullptr || compute_source || compute_share || parent->compute_share) {
         return nullptr;
     }
 
@@ -1023,11 +1049,17 @@ void llama_context::sched_sync_family() {
 }
 
 void llama_context::sched_reserve() {
+    auto compute_lock = lock_compute();
     // the contexts that share the compute buffers must be done with them, before this context uses or grows them
     sched_sync_family();
 
     if (!sched_need_reserve) {
         return;
+    }
+    if (compute_share) {
+        for (auto * context : compute_share->contexts) {
+            if (context && context != this) compute_source = context;
+        }
     }
 
     sched_need_reserve = false;
@@ -1198,6 +1230,49 @@ void llama_context::sched_reserve() {
         if (!gf) {
             throw std::runtime_error("failed to allocate compute pp buffers");
         }
+    }
+
+    if (compute_source) {
+        int devices = 0;
+        bool supported = !sched_child && ctx_children.empty() && !compute_source->sched_child &&
+            compute_source->ctx_children.empty() && (!compute_source->compute_share || compute_source->compute_share == compute_share) &&
+            compute_source->cparams.n_seq_max == 1;
+        for (auto backend : backend_ptrs) {
+            auto dev = ggml_backend_get_device(backend);
+            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) continue;
+            ++devices;
+            auto reg = ggml_backend_dev_backend_reg(dev);
+            auto supports = (bool (*)(ggml_backend_dev_t)) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_gdn_txn_supported");
+            supported = supported && supports && supports(dev);
+        }
+        // Both graphs must be discarded before either reserved buffer can be replaced.
+        synchronize();
+        compute_source->synchronize();
+        for (auto * ctx : {this, compute_source}) {
+            for (auto & res : ctx->gf_res_prev) {
+                res.reset();
+            }
+            ctx->gf_res_prev_active = nullptr;
+            ctx->gf_res_reserve->reset();
+        }
+        ggml_backend_sched_reset(sched.get());
+        ggml_backend_sched_reset(compute_source->sched.get());
+        if (supported && devices == 1 && ggml_backend_sched_share_compute_buffers(sched.get(), compute_source->sched.get())) {
+            if (!compute_share) {
+                compute_share = std::make_shared<llama_compute_share>();
+                compute_share->contexts[0] = this;
+                compute_share->contexts[1] = compute_source;
+            }
+            compute_source->compute_share = compute_share;
+            compute_share->active = this;
+            for (size_t i = 0; i < compute_source->backend_ptrs.size(); ++i) {
+                compute_source->backend_buf_exp_size[i] = ggml_backend_sched_get_buffer_size(compute_source->sched.get(), compute_source->backend_ptrs[i]);
+            }
+            LLAMA_LOG_INFO("%s: shared MTP device compute buffers enabled\n", __func__);
+        } else {
+            LLAMA_LOG_INFO("%s: shared MTP compute unavailable, using separate buffers\n", __func__);
+        }
+        compute_source = nullptr;
     }
 
     for (size_t i = 0; i < backend_ptrs.size(); ++i) {
@@ -2258,6 +2333,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 }
 
 int llama_context::encode(const llama_batch_ext & batch_inp) {
+    auto compute_lock = lock_compute();
+
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;
@@ -2526,6 +2603,8 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    auto compute_lock = lock_compute();
+
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);

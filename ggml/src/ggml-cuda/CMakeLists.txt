@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.18)  # for CMAKE_CUDA_ARCHITECTURES
 
+option(GGML_CUDA_SM75_Q6_SIGNED_DOT "SM75: use one signed DP4A per packed Q6_K word in MMVQ" OFF)
+option(GGML_CUDA_SM75_Q8_0_FAST_HALF "SM75: experimental packed Q8_0 to FP16 conversion in FlashAttention" OFF)
+
 # ARM64EC uses the x64 ABI, so it needs the x64 import libraries. The arm64 ones
 # hold native ARM64 symbols and cannot satisfy EC references at link time.
 # FindCUDAToolkit picks the library dir from the host arch, not the target, so
@@ -129,6 +132,12 @@ if (CUDAToolkit_FOUND)
                              ${GGML_SOURCES_CUDA}
                             )
 
+    if (GGML_CUDA_SM75_Q6_SIGNED_DOT)
+        target_compile_definitions(ggml-cuda PRIVATE GGML_CUDA_SM75_Q6_SIGNED_DOT)
+    endif()
+    if (GGML_CUDA_SM75_Q8_0_FAST_HALF)
+        target_compile_definitions(ggml-cuda PRIVATE GGML_CUDA_SM75_Q8_0_FAST_HALF)
+    endif()
     target_link_libraries(ggml-cuda PRIVATE ${CMAKE_DL_LIBS})
 
     if (GGML_CUDA_GRAPHS)

@@ -171,8 +171,7 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     if (cc < GGML_CUDA_CC_VOLTA) {
         return false;
     }
-    //we only support fusion for ncols_dst = 1
-    if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1) {
+    if (tensor->op == GGML_OP_MUL_MAT && !ggml_cuda_mmvq_fusion_supported(src0->type, cc, dst->ne[1])) {
         return false;
     }
 
@@ -2516,7 +2515,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 break;
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n)) {
+            if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n) &&
+                    (ids || up_n->ne[1] == 1 ||
+                     (ggml_cuda_bias_has_dst_strides(up_bias_tensor, glu) &&
+                      ggml_cuda_bias_has_dst_strides(gate_bias_tensor, glu)))) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate_n->src[0];
                 fusion_data.x_bias     = up_bias_tensor;

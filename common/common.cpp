@@ -1773,6 +1773,17 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
     }
     cparams_dft.n_rs_seq = 0;
 
+    // keep the fit estimate in sync with common_speculative_init_result (see there)
+    const bool has_block_draft = std::any_of(
+        params.speculative.types.begin(), params.speculative.types.end(),
+        [](common_speculative_type t) {
+            return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+        });
+    if (has_block_draft) {
+        cparams_dft.n_ubatch = std::min(cparams_dft.n_ubatch,
+                std::max<uint32_t>(params_dft.n_parallel * (uint32_t) std::max(1, params_dft.speculative.draft.n_max + 1), 64));
+    }
+
     const common_fit_extra_model extra = {
         /*.paths_model    =*/ params_dft.model.get_paths(),
         /*.mparams        =*/ &mparams_dft,
@@ -1796,6 +1807,14 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
+
+    // DSpark's markov head reads the lm_head output in-graph (argmax over the full vocabulary),
+    // so it keeps the lm_head replicated on every device. The flag must be set before the model
+    // is loaded, since the tensor split state is fixed during load.
+    if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR && !params.speculative.draft.mparams.path.empty() &&
+            common_speculative_draft_replicated_lm_head(params.speculative.draft.mparams.path)) {
+        mparams.output_replicated = true;
+    }
 
     common_fit_apply(params, mparams, cparams);
 

@@ -5241,3 +5241,14 @@ void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 4, 1e-12f, true));
     }
 }
+
+void add_sm75_q6_fusion(test_cases_t & cases) {
+    for (int n : {1, 2, 3, 4}) {
+        for (bool bias : {false, true}) {
+            cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q6_K, GGML_GLU_OP_SWIGLU, n, 128, 512,
+                false, 1, 1, false, bias, true, false, {1, 1}));
+            cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q6_K, GGML_GLU_OP_SWIGLU, n, 128, 512,
+                true, 16, 8, true, bias, true, false, {1, 1}));
+        }
+    }
+}

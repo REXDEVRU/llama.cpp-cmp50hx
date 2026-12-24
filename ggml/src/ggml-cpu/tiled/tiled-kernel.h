@@ -15,7 +15,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#if defined(__AVX2__)
+#if defined(__AVX__)
 #include <immintrin.h>
 #endif
 
@@ -119,6 +119,59 @@ inline void tiled_unpk_sign32(uint64_t g0, uint64_t g1, uint64_t g2, uint64_t g3
 inline void tiled_unpk_tern8(const uint8_t * src, int8_t delta, uint8_t * dst) {
     const __m128i v = _mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i *) src));
     const __m128i p = _mm_add_epi16(_mm_slli_epi16(v, 3), _mm_set1_epi16(128 + (int) delta));
+    _mm_storel_epi64((__m128i *) dst, _mm_packus_epi16(p, _mm_setzero_si128()));
+}
+#elif defined(__AVX__)
+inline void tiled_unpk_nib4(const uint8_t * src, uint8_t * lo, uint8_t * hi) {
+    const __m128i mask = _mm_set1_epi8(0x0F);
+    for (int i = 0; i < 2; i++) {
+        const __m128i v = _mm_loadu_si128((const __m128i *) (src + 16 * i));
+        _mm_storeu_si128((__m128i *) (lo + 16 * i), _mm_and_si128(v, mask));
+        _mm_storeu_si128((__m128i *) (hi + 16 * i), _mm_and_si128(_mm_srli_epi16(v, 4), mask));
+    }
+}
+template <int S> inline void tiled_unpk_2bit(const uint8_t * src, uint8_t * dst) {
+    const __m128i mask = _mm_set1_epi8(3);
+    for (int i = 0; i < 2; i++) {
+        const __m128i v = _mm_loadu_si128((const __m128i *) (src + 16 * i));
+        _mm_storeu_si128((__m128i *) (dst + 16 * i), _mm_and_si128(_mm_srli_epi16(v, S), mask));
+    }
+}
+template <int S, int D, int M>
+inline void tiled_unpk_or(uint8_t * dst, const uint8_t * src) {
+    const __m128i mask = _mm_set1_epi8((int8_t) (M << D));
+    const __m128i field = _mm_set1_epi8(M);
+    for (int i = 0; i < 2; i++) {
+        const __m128i d = _mm_loadu_si128((const __m128i *) (dst + 16 * i));
+        const __m128i s = _mm_loadu_si128((const __m128i *) (src + 16 * i));
+        const __m128i v = _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(s, S), field), D);
+        _mm_storeu_si128((__m128i *) (dst + 16 * i), _mm_or_si128(d, _mm_and_si128(v, mask)));
+    }
+}
+inline void tiled_lut8(const uint8_t * lut, const uint8_t * src, uint8_t * dst) {
+    const __m128i table = _mm_loadu_si128((const __m128i *) lut);
+    _mm_storeu_si128((__m128i *) dst, _mm_shuffle_epi8(table, _mm_loadu_si128((const __m128i *) src)));
+}
+inline void tiled_unpk_sign32(uint64_t g0, uint64_t g1, uint64_t g2, uint64_t g3,
+                              const uint8_t signs[4], uint8_t * dst32) {
+    const uint64_t g[4] = { g0, g1, g2, g3 };
+    const __m128i sel = _mm_set1_epi64x((int64_t) UINT64_C(0x8040201008040201));
+    const __m128i bias = _mm_set1_epi8((int8_t) 128);
+    for (int i = 0; i < 4; i += 2) {
+        const uint64_t s0 = (uint64_t) signs[i] * UINT64_C(0x0101010101010101);
+        const uint64_t s1 = (uint64_t) signs[i + 1] * UINT64_C(0x0101010101010101);
+        const __m128i sv = _mm_set_epi64x((int64_t) s1, (int64_t) s0);
+        const __m128i v = _mm_set_epi64x((int64_t) g[i + 1], (int64_t) g[i]);
+        const __m128i mask = _mm_cmpeq_epi8(_mm_and_si128(sv, sel), sel);
+        const __m128i signed_v = _mm_sub_epi8(_mm_xor_si128(v, mask), mask);
+        _mm_storeu_si128((__m128i *) (dst32 + i * 8), _mm_add_epi8(signed_v, bias));
+    }
+}
+inline void tiled_unpk_tern8(const uint8_t * src, int8_t delta, uint8_t * dst) {
+    const __m128i v = _mm_loadl_epi64((const __m128i *) src);
+    const __m128i sign = _mm_cmpgt_epi8(_mm_setzero_si128(), v);
+    const __m128i v16 = _mm_unpacklo_epi8(v, sign);
+    const __m128i p = _mm_add_epi16(_mm_slli_epi16(v16, 3), _mm_set1_epi16(128 + (int) delta));
     _mm_storel_epi64((__m128i *) dst, _mm_packus_epi16(p, _mm_setzero_si128()));
 }
 #else

@@ -3079,6 +3079,22 @@ std::vector<common_speculative_type> common_speculative_types_from_gguf(const st
     return { type };
 }
 
+bool common_speculative_draft_replicated_lm_head(const std::string & path) {
+    struct gguf_init_params gguf_params = {
+        /* .no_alloc = */ true,
+        /* .ctx      = */ nullptr,
+    };
+
+    gguf_context_ptr gguf_ctx(gguf_init_from_file(path.c_str(), gguf_params));
+    if (!gguf_ctx) {
+        return false;
+    }
+
+    // DSpark's markov head reads the lm_head output in-graph; a split lm_head loses that access,
+    // so the caller replicates the lm_head on every device
+    return gguf_find_tensor(gguf_ctx.get(), "markov_w1.weight") >= 0;
+}
+
 static uint32_t common_get_enabled_speculative_configs(const std::vector<common_speculative_type> & configs) {
     uint32_t result = 0;
     for (size_t i = 0; i < configs.size(); i++) {
@@ -3323,6 +3339,25 @@ common_speculative_init_result::common_speculative_init_result(
     //       the extra memory for small models is likely negligible?
     cparams.n_rs_seq  = 0;
     cparams.ctx_other = ctx_tgt;
+
+    // DFlash2/DSpark rank the full target vocabulary (in-graph or on the CPU after the decode),
+    // so the lm_head output for every block position grows with n_ubatch * n_vocab.
+    // Their largest decode batch is one noise block per sequence (n_max + 1 tokens), but the
+    // target-feature prefill (encoder + KV injection) is chunked by the same ubatch, so keep a
+    // floor: anything below ~64 tokens per chunk is launch-bound and degrades prompt processing.
+    const bool has_block_draft = std::any_of(
+        params.speculative.types.begin(), params.speculative.types.end(),
+        [](common_speculative_type t) {
+            return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+        });
+    if (has_block_draft) {
+        const uint32_t n_ubatch_dft = std::max<uint32_t>(
+            params.n_parallel * (uint32_t) std::max(1, params.speculative.draft.n_max + 1), 64);
+        if (cparams.n_ubatch > n_ubatch_dft) {
+            LOG_INF("%s: capping draft context ubatch from %u to %u (block draft)\n", __func__, cparams.n_ubatch, n_ubatch_dft);
+            cparams.n_ubatch = n_ubatch_dft;
+        }
+    }
 
     std::string model_path;
     if (has_draft) {

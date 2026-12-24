@@ -239,6 +239,47 @@ struct test_mul_mat : public test_case {
     }
 };
 
+struct test_swiglu_mmq : public test_mul_mat {
+    test_swiglu_mmq(ggml_type type, int64_t rows, int64_t tokens, int64_t width)
+        : test_mul_mat(type, GGML_TYPE_F32, rows, tokens, width, {1, 1}, {1, 1}) {}
+
+    bool run_whole_graph() override { return true; }
+
+    std::string op_desc(ggml_tensor *) override { return "SWIGLU_MMQ"; }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context *) override {
+        return build_graph(ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * weight = ggml_new_tensor_2d(ctx, type_a, k, m);
+        ggml_tensor * gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_tensor * up = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        return ggml_mul_mat(ctx, weight, ggml_swiglu_split(ctx, gate, up));
+    }
+};
+
+test_cases_t make_swiglu_mmq_cases(bool perf) {
+    std::vector<std::unique_ptr<test_case>> cases;
+    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS, GGML_TYPE_Q6_K, GGML_TYPE_Q2_K, GGML_TYPE_Q5_K}) {
+        if (perf && (type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q5_K)) {
+            continue;
+        }
+        if (perf) {
+            for (int64_t tokens : {256, 1024, 2048}) {
+                cases.emplace_back(new test_swiglu_mmq(type, 4096, tokens, 12288));
+                cases.emplace_back(new test_swiglu_mmq(type, 5120, tokens, 17408));
+            }
+        } else {
+            for (int64_t tokens : {1, 9, 32, 256, 1024}) {
+                cases.emplace_back(new test_swiglu_mmq(type, 128, tokens, 256));
+                cases.emplace_back(new test_swiglu_mmq(type, 129, tokens, 768));
+            }
+        }
+    }
+    return cases;
+}
+
 // MUL_MAT with the result type set by ggml_set_compute_type, then changed by ggml_set_type if set_type is given
 struct test_mul_mat_compute_type : public test_mul_mat {
     const ggml_type type_dst;
@@ -2142,4 +2183,16 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             }
         }
     }
+}
+
+// Short functional cases across the MMVQ / MMQ boundary, including broadcast routing.
+test_cases_t make_sm75_q6_cases() {
+    test_cases_t cases;
+    for (int n : {1, 2, 3, 4, 8, 9, 64, 816}) {
+        cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 128, n, 2048, {1, 1}, {1, 1}));
+        for (bool broadcast : {false, true}) {
+            cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K, GGML_TYPE_F32, 16, 8, broadcast, 64, n, 512));
+        }
+    }
+    return cases;
 }

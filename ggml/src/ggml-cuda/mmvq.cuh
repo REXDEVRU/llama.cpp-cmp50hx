@@ -1,3 +1,5 @@
+#pragma once
+
 #include "common-context.cuh"
 #include "mm.cuh"
 
@@ -6,6 +8,14 @@
 #define MMVQ_MAX_GROUP_BATCH_SIZE 4 // Max. src1 columns of an MMVQ group (decode and spec-decode verify), wider batches run each MUL_MAT alone.
 
 bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11);
+
+static constexpr bool ggml_cuda_mmvq_fusion_supported(ggml_type type, int cc, int64_t ncols) {
+    if (cc == GGML_CUDA_CC_TURING && ncols >= 2) {
+        // Dense verification only. The dedicated multi-token MoE kernel consumes its own per-token ids.
+        return (type == GGML_TYPE_IQ4_XS && ncols <= 4) || (type == GGML_TYPE_Q6_K && ncols <= 3);
+    }
+    return ncols == 1;
+}
 
 // Returns the maximum batch size for which MMVQ should be used for MUL_MAT_ID,
 // based on the quantization type and GPU architecture (compute capability).

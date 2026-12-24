@@ -25,6 +25,8 @@ struct llama_file {
     size_t tell() const;
     size_t size() const;
 
+    const std::string & name() const; // path this file was opened from
+
     int file_id() const; // fileno overload
 
     void seek(size_t offset, int whence) const;

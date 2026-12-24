@@ -240,6 +240,14 @@ static void add_group_cases(test_cases_t & test_cases, test_group group, void (*
 
 // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
 static test_cases_t make_test_cases_eval() {
+    if (getenv("GGML_TEST_SM75_Q6")) {
+        auto cases = make_sm75_q6_cases();
+        add_sm75_q6_fusion(cases);
+        return cases;
+    }
+    if (getenv("GGML_TEST_SWIGLU_MMQ")) {
+        return make_swiglu_mmq_cases(false);
+    }
     test_cases_t test_cases;
     add_group_cases(test_cases, TEST_GROUP_GEMM,      add_eval_cases_gemm);
     add_group_cases(test_cases, TEST_GROUP_CONV,      add_eval_cases_conv);
@@ -252,6 +260,9 @@ static test_cases_t make_test_cases_eval() {
 
 // Test cases for performance evaluation: should be representative of real-world use cases
 static test_cases_t make_test_cases_perf() {
+    if (getenv("GGML_TEST_SWIGLU_MMQ")) {
+        return make_swiglu_mmq_cases(true);
+    }
     test_cases_t test_cases;
     add_group_cases(test_cases, TEST_GROUP_GEMM,      add_perf_cases_gemm);
     add_group_cases(test_cases, TEST_GROUP_CONV,      add_perf_cases_conv);

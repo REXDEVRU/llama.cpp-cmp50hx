@@ -1,3 +1,23 @@
+# llama.cpp for NVIDIA CMP 50HX
+
+This fork targets Turing SM75 cards running Qwen4-35B-A3B and other GGUF models. It is based on [ggml-org/llama.cpp at 3eb48dc7e](https://github.com/ggml-org/llama.cpp/commit/3eb48dc7ea7bfedc76724ce88c37ac02825f268d).
+
+- CUDA changes include signed DP4A for Q6_K, Q8_0 half conversion, IQ kernels, and small-batch matrix and gate/up dispatch tuned for SM75.
+- The CPU path includes AVX1 repacking for older Xeons. The fork also carries changes to memory management, recurrent state handling and speculative decoding.
+- The Linux build targets CUDA 7.5 compute capability with NCCL, OpenMP and RPC. Shared libraries are resolved relative to the executable.
+
+Build on the deployment host with CUDA, NCCL, CMake and Ninja installed. Set `CUDA_HOME` if the CUDA toolkit is outside the default path. The build script does not install files or manage a service.
+
+```bash
+JOBS=8 ./sm75/build-qwen4.sh
+python3 sm75/test-q6-signed.py
+./build-sm75/bin/llama-server --version
+```
+
+The upstream README follows. Its release links and CI badges refer to ggml-org.
+
+---
+
 # llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)

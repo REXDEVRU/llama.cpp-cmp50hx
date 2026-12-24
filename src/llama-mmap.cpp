@@ -398,7 +398,6 @@ struct llama_file::impl {
             std::fclose(fp);
         }
     }
-    std::string fname;
 #else
     impl(const char * fname, const char * mode, [[maybe_unused]] const bool use_direct_io = false) : fname(fname) {
 #ifdef __linux__
@@ -625,8 +624,9 @@ struct llama_file::impl {
         }
     }
     int fd = -1;
-    std::string fname;
 #endif
+
+    std::string fname;
 
     size_t read_alignment() const {
         return alignment;
@@ -652,6 +652,9 @@ size_t llama_file::size() const { return pimpl->size; }
 size_t llama_file::read_alignment() const { return pimpl->read_alignment(); }
 bool llama_file::has_direct_io() const { return pimpl->has_direct_io(); }
 
+const std::string & llama_file::name() const {
+    return pimpl->fname;
+}
 const char * llama_file::path() const { return pimpl->fname.c_str(); }
 
 int llama_file::file_id() const {

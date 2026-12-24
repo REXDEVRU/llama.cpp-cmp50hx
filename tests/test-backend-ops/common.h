@@ -439,6 +439,10 @@ struct test_case {
 // the test cases of each group, defined in tests/test-backend-ops/<group>.cpp
 using test_cases_t = std::vector<std::unique_ptr<test_case>>;
 
+test_cases_t make_swiglu_mmq_cases(bool perf);
+test_cases_t make_sm75_q6_cases();
+void add_sm75_q6_fusion(test_cases_t & cases);
+
 void add_eval_cases_gemm     (test_cases_t & test_cases);
 void add_eval_cases_conv     (test_cases_t & test_cases);
 void add_eval_cases_attention(test_cases_t & test_cases);
