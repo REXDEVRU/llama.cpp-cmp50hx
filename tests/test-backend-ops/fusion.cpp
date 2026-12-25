@@ -5243,7 +5243,7 @@ void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
 }
 
 void add_sm75_q6_fusion(test_cases_t & cases) {
-    for (int n : {1, 2, 3, 4}) {
+    for (int n : {1, 2, 3, 4, 5, 6, 7, 8}) {
         for (bool bias : {false, true}) {
             cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q6_K, GGML_GLU_OP_SWIGLU, n, 128, 512,
                 false, 1, 1, false, bias, true, false, {1, 1}));

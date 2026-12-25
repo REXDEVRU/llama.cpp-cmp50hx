@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <type_traits>
 
 // only enabled on DGX Spark, where it is a gain on every type below. On the higher-bandwidth parts the kernel
@@ -324,6 +325,18 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
         if (cc == GGML_CUDA_CC_PASCAL || cc == GGML_CUDA_CC_VOLTA || cc >= GGML_CUDA_CC_ADA_LOVELACE) {
             return MMVQ_MAX_BATCH_SIZE;
         }
+#ifndef GGML_CUDA_FORCE_CUBLAS
+        // Opt in to grouped MMQ for Q6_K expert verification on Turing.
+        // The scheduler, fusion checks and runtime dispatch share this cutoff.
+        if (cc == GGML_CUDA_CC_TURING && type == GGML_TYPE_Q6_K) {
+            static const int cutoff = []() {
+                const char * value = std::getenv("GGML_SM75_Q6_MOE_MMVQ_MAX");
+                return value && value[0] >= '4' && value[0] <= '8' && !value[1] ?
+                    int(value[0] - '0') : MMVQ_MAX_BATCH_SIZE;
+            }();
+            return cutoff;
+        }
+#endif
         if (cc >= GGML_CUDA_CC_TURING) {
             return get_mmvq_mmid_max_batch_turing_plus(type);
         }

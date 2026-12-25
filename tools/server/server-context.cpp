@@ -21,6 +21,7 @@
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
+#include "df7-policy.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "base64.hpp"
@@ -516,6 +517,10 @@ struct server_slot {
     // accepted tokens per draft position
     // not in server_slot_stats to avoid copying to every task result
     std::vector<uint64_t> n_accepted_per_pos;
+    bool track_df7 = false;
+    df7_stats df7;
+    llama_decode_io df7_tgt_start;
+    llama_decode_io df7_dft_start;
 
     std::function<void(int /* id_slot */)>   callback_on_release;
     std::function<void(const server_slot &)> callback_on_reset; // called before reset()
@@ -560,6 +565,10 @@ struct server_slot {
         // note: callback_on_reset() must have run before this, see release()
         stats = {};
         n_accepted_per_pos.clear();
+        df7 = {};
+        if (track_df7) {
+            df7.policy.configure(getenv("LLAMA_DF7_VERIFY"));
+        }
 
         n_predict_max = -1;
 
@@ -904,6 +913,29 @@ struct server_slot {
         SLT_INF(*this,
                 "  graph reallocs = %10d    / %5d        (same size) / (changed size)\n",
                 llama_perf_context(ctx_tgt).n_reallocs_same, llama_perf_context(ctx_tgt).n_reallocs_diff);
+
+        if (df7.rounds) {
+            const auto target = llama_get_decode_io(ctx_tgt);
+            const auto draft  = llama_get_decode_io(ctx_dft);
+            const double bytes = 1.0/df7.rounds;
+            SLT_INF(*this, "DF7 bytes/round target_logits=%.0f features_out=%.0f features_in=%.0f draft_nextn=%.0f draft_logits=%.0f\n",
+                    (target.logits_out   - df7_tgt_start.logits_out)*bytes,
+                    (target.features_out - df7_tgt_start.features_out)*bytes,
+                    (draft.features_in   - df7_dft_start.features_in)*bytes,
+                    (draft.nextn_out     - df7_dft_start.nextn_out)*bytes,
+                    (draft.logits_out    - df7_dft_start.logits_out)*bytes);
+            const double scale = 0.001/df7.rounds;
+            SLT_INF(*this, "DF7 host ms/round n=%d draft=%.3f verify=%.3f inject=%.3f sample=%.3f rollback=%.3f total=%.3f replays=%d\n",
+                    df7.rounds, df7.draft*scale, df7.verify*scale, df7.inject*scale, df7.sample*scale,
+                    df7.rollback*scale, df7.total*scale, df7.replays);
+            for (int k : {4, 5, 7}) {
+                const auto & s = df7.policy.by_length[k];
+                if (s.rounds) {
+                    SLT_INF(*this, "DF7 verify k=%d n=%d mean=%.3f ms=%.3f\n",
+                            k, s.rounds, (double) s.tokens/s.rounds, 0.001*s.us/s.rounds);
+                }
+            }
+        }
 
         const int32_t n_draft_total       = stats.n_draft_tokens;
         const int32_t n_draft_accepted    = stats.n_draft_accepted;
@@ -1699,6 +1731,16 @@ private:
             slot.id      = i;
             slot.ctx_tgt = ctx_tgt;
             slot.ctx_dft = ctx_dft;
+            slot.track_df7 = params_base.n_parallel == 1 && model_dft &&
+                    llama_model_dflash_variant(model_dft) == LLAMA_DFLASH_VARIANT_DFLASH2 &&
+                    !params_base.speculative.has_synth() &&
+                    std::all_of(params_base.speculative.types.begin(), params_base.speculative.types.end(),
+                        [](common_speculative_type type) {
+                            return type == COMMON_SPECULATIVE_TYPE_NONE || type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+                                   type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+                        }) &&
+                    params_base.speculative.draft.n_max == 7 &&
+                    params_base.speculative.draft.n_min <= 4;
             slot.mem.init(ctx_tgt, ctx_dft);
             slot.spec    = spec.get();
             slot.n_ctx   = n_ctx_slot();
@@ -4173,7 +4215,10 @@ private:
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = slot.get_n_draft_max();
+                int n_draft_max = slot.get_n_draft_max();
+                if (slot.track_df7) {
+                    n_draft_max = std::min(n_draft_max, slot.df7.policy.limit);
+                }
 
                 if (n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
@@ -4214,6 +4259,13 @@ private:
                             /* .seed     = */ slot.task->params.sampling.seed,
                         };
 
+                        if (slot.track_df7) {
+                            if (slot.df7.rounds == 0) {
+                                slot.df7_tgt_start = llama_get_decode_io(slot.ctx_tgt);
+                                slot.df7_dft_start = llama_get_decode_io(slot.ctx_dft);
+                            }
+                            slot.df7.start = ggml_time_us();
+                        }
                         drafting.push_back(&slot);
                     }
                 }
@@ -4233,6 +4285,14 @@ private:
             auto & ckpt  = slot.spec_ckpt;
 
             slot.stats.n_draft_tokens += draft.size();
+            if (slot.df7.start) {
+                if (draft.empty()) {
+                    slot.df7.start = 0;
+                } else {
+                    slot.df7.proposed = (int) draft.size();
+                    slot.df7.draft += ggml_time_us() - slot.df7.start;
+                }
+            }
 
             // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
             const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
@@ -5088,6 +5148,8 @@ private:
 
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
+        df7_stats * phase = slots.size() == 1 && slots[0].df7.start ? &slots[0].df7 : nullptr;
+        const int64_t t_verify = phase ? ggml_time_us() : 0;
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
@@ -5095,6 +5157,10 @@ private:
                 llama_synchronize(ctx_tgt);
             }
         });
+
+        if (phase) {
+            phase->verify += ggml_time_us() - t_verify;
+        }
 
         if (ret != 0) {
             // a failing batch is retried in halves, so with a single token the one at `off` is the one that cannot
@@ -5166,9 +5232,13 @@ private:
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
             bool ok = true;
+            const int64_t t_inject = phase ? ggml_time_us() : 0;
             queue_tasks.yield_to_queue([&]() {
                 ok = common_speculative_process(spec.get(), batch.view);
             });
+            if (phase) {
+                phase->inject += ggml_time_us() - t_inject;
+            }
 
             if (!ok) {
                 SRV_ERR("%s", "failed to process speculative batch\n");
@@ -5343,7 +5413,13 @@ private:
 
             // verify and try to accept the draft
             {
-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
+                const bool use_ckpt_tgt =
+                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+
+                const int64_t t_sample = slot.df7.start ? ggml_time_us() : 0;
+                common_sampler_ptr smpl_save(use_ckpt_tgt ? common_sampler_clone(slot.smpl.get()) : nullptr);
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
@@ -5370,11 +5446,9 @@ private:
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 
-                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
-
+                if (slot.df7.start) {
+                    slot.df7.sample += ggml_time_us() - t_sample;
+                }
                 // check for partial draft acceptance
                 if (n_rollback > 0) {
                     if (use_ckpt_tgt) {
@@ -5383,6 +5457,7 @@ private:
                         }
 
                         // partial acceptance is not supported by the context -> truncate the draft and restore the state
+                        const int64_t t_restore = slot.df7.start ? ggml_time_us() : 0;
                         slot.spec_is_replay = true;
                         slot.spec_draft = std::move(accepted);
 
@@ -5400,6 +5475,10 @@ private:
 
                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
                         common_sampler_copy(smpl_save.get(), slot.smpl.get());
+                        if (slot.df7.start) {
+                            ++slot.df7.replays;
+                            slot.df7.rollback += ggml_time_us() - t_restore;
+                        }
 
                         return;
                     }
@@ -5443,7 +5522,13 @@ private:
             slot.sampled = ids.back(); // last accepted token
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
+            const int64_t t_trim = slot.df7.start ? ggml_time_us() : 0;
             slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+            if (slot.df7.start) {
+                const int64_t now = ggml_time_us();
+                slot.df7.rollback += now - t_trim;
+                slot.df7.finish((int) n_accepted, now);
+            }
 
             for (size_t i = 0; i < ids.size(); ++i) {
                 completion_token_output result;

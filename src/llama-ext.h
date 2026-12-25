@@ -247,3 +247,12 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 
 // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
 LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
+
+// Logical bytes at decode API boundaries, before any backend-specific staging.
+struct llama_decode_io {
+    uint64_t logits_out   = 0;
+    uint64_t features_out = 0;
+    uint64_t features_in  = 0;
+    uint64_t nextn_out    = 0;
+};
+LLAMA_API llama_decode_io llama_get_decode_io(const llama_context * ctx);

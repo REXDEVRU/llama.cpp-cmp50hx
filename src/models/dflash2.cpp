@@ -1,5 +1,8 @@
 #include "models.h"
 
+#include <cstdlib>
+#include <cstring>
+
 #include "llama-impl.h"
 
 void llama_model_dflash::load_tensors_dflash2() {
@@ -75,6 +78,20 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
     }
     if (!ggml_is_contiguous(dynamic) || dynamic->ne[1] != n_tokens) {
         dynamic = ggml_cont_2d(ctx0, dynamic, dynamic->ne[0], n_tokens);
+    }
+    // Two causal taps, 16 channels per dynamic coefficient. Keep the
+    // portable graph for other checkpoints and for reference comparisons.
+    const char * fused = getenv("LLAMA_DF7_CONV");
+    if (fused && std::strcmp(fused, "1") == 0 && kernel_size == 2 && group_size == 16 &&
+            block_size > 0 && block_size <= 8 && hidden_size == 2048 &&
+            hidden->type == GGML_TYPE_F32 && dynamic->type == GGML_TYPE_F32 && base->type == GGML_TYPE_F32 &&
+            dynamic->ne[0] == 4*n_groups && ggml_is_contiguous(base) && ggml_nelements(base) == 4*hidden_size) {
+        ggml_tensor * args[] = { hidden, dynamic, base };
+        auto * out = ggml_custom_4d(ctx0, GGML_TYPE_F32, hidden_size, n_tokens, 1, 1, args, 3,
+                nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_df7_conv"));
+        out->op_params[GGML_INTERNAL_OP_PARAMS + 0] = side;
+        out->op_params[GGML_INTERNAL_OP_PARAMS + 1] = (int32_t) block_size;
+        return out;
     }
     ggml_tensor * blocks = ggml_reshape_3d(ctx0, hidden, hidden_size, block_size, n_blocks);
     ggml_tensor * coeffs = ggml_reshape_4d(ctx0, dynamic, n_groups, kernel_size, 2, n_tokens);

@@ -2188,7 +2188,7 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
 // Short functional cases across the MMVQ / MMQ boundary, including broadcast routing.
 test_cases_t make_sm75_q6_cases() {
     test_cases_t cases;
-    for (int n : {1, 2, 3, 4, 8, 9, 64, 816}) {
+    for (int n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 64, 816}) {
         cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 128, n, 2048, {1, 1}, {1, 1}));
         for (bool broadcast : {false, true}) {
             cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K, GGML_TYPE_F32, 16, 8, broadcast, 64, n, 512));

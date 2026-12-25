@@ -1,6 +1,7 @@
 #include "ggml.h"
 #include "ggml-impl.h"
 #include "ggml-backend.h"
+#include "ggml-meta-replica.h"
 #include "ggml-backend-impl.h"
 #include "ggml-alloc.h"
 #include "ggml-cpp.h"
@@ -1341,6 +1342,27 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(co
 
     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) tensor->buffer->context;
     return ggml_backend_meta_get_split_state(buf_ctx->get_simple_tensor_container(tensor), tensor, assume_sync);
+}
+
+ggml_tensor * ggml_backend_meta_read_replica(ggml_tensor * tensor, ggml_backend_dev_t device) {
+    if (!device || !tensor || !tensor->buffer || !ggml_backend_buffer_is_meta(tensor->buffer) ||
+            tensor->view_src || tensor->op != GGML_OP_NONE || !ggml_is_contiguous(tensor)) {
+        return nullptr;
+    }
+    const auto ss = ggml_backend_meta_get_split_state(tensor, /*assume_sync=*/ false);
+    if (ss.axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED || ss.n_segments != 1 || ss.nr[0] != 1) {
+        return nullptr;
+    }
+    for (size_t i = 0; i < ggml_backend_meta_buffer_n_bufs(tensor->buffer); ++i) {
+        auto * local = ggml_backend_meta_buffer_simple_tensor(tensor, i);
+        if (!local || !local->buffer || !local->data || local->type != tensor->type ||
+                ggml_backend_buft_get_device(ggml_backend_buffer_get_type(local->buffer)) != device ||
+                !ggml_are_same_shape(tensor, local) || !ggml_are_same_stride(tensor, local)) {
+            continue;
+        }
+        return local;
+    }
+    return nullptr;
 }
 
 static void * ggml_backend_meta_buffer_get_base(ggml_backend_buffer_t buffer) {

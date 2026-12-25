@@ -12458,12 +12458,38 @@ static void ggml_compute_forward_internal_saxpy(
     }
 }
 
+static void ggml_compute_forward_df7_conv(const ggml_compute_params * params, ggml_tensor * dst) {
+    const auto * x = dst->src[0];
+    const auto * coeff = dst->src[1];
+    const auto * base = dst->src[2];
+    const int side = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS);
+    const int block = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 1);
+    GGML_ASSERT(side >= 0 && side < 2 && block >= 1 && block <= 8);
+    GGML_ASSERT(dst->ne[0] == 2048 && ggml_is_matrix(dst) && dst->ne[1] % block == 0);
+    GGML_ASSERT(x && coeff && base && ggml_are_same_shape(x, dst));
+    GGML_ASSERT(ggml_nelements(coeff) == 512*dst->ne[1] && ggml_nelements(base) == 8192);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && coeff->type == GGML_TYPE_F32 && base->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(x) && ggml_is_contiguous(coeff) && ggml_is_contiguous(base) && ggml_is_contiguous(dst));
+    const auto * h = (const float *) x->data;
+    const auto * w = (const float *) base->data + side*4096;
+    const auto * d = (const float *) coeff->data + side*256;
+    const int64_t n = ggml_nelements(dst);
+    for (int64_t i = n*params->ith/params->nth; i < n*(params->ith + 1)/params->nth; ++i) {
+        const int64_t c = i % 2048;
+        const int64_t t = i / 2048;
+        const int64_t j = t*512 + c/16;
+        const float prev = t % block ? h[i - 2048] : 0.0f;
+        ((float *) dst->data)[i] = (d[j] + w[c])*h[i] + (d[j + 128] + w[c + 2048])*prev;
+    }
+}
+
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
 static const struct {
     const char         * id;
     ggml_internal_op_fun fun;
 } ggml_internal_ops[] = {
+    { "ggml_internal_df7_conv",    ggml_compute_forward_df7_conv       },
     { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
     { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
 };

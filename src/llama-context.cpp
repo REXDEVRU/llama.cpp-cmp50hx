@@ -1,3 +1,4 @@
+#include "ggml-meta-replica.h"
 #include "llama-context.h"
 
 #include "ggml.h"
@@ -1879,13 +1880,32 @@ void llama_context::set_embeddings_layer_inp_dev(bool value) {
     layer_inp_dev_alloc();
 }
 
+// A single-device draft can gather directly from its own TP replica.
+// Never pass a meta buffer to a simple backend: that copies the entire batch.
+static ggml_tensor * dflash_source(const llama_model & model, const llama_context * target) {
+    ggml_tensor * src = target ? target->get_layer_inp_dev() : nullptr;
+    if (!src || model.arch != LLM_ARCH_DFLASH) {
+        return nullptr;
+    }
+    auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(src->buffer));
+    if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_META &&
+            model.devices.size() == 1 && target->get_model().arch == LLM_ARCH_QWEN4EXP &&
+            llama_model_dflash_variant(&model) == LLAMA_DFLASH_VARIANT_DFLASH2) {
+        const char * mode = getenv("LLAMA_DF7_LOCAL");
+        if (mode && std::strcmp(mode, "1") == 0) {
+            return ggml_backend_meta_read_replica(src, model.devices.front().dev);
+        }
+    }
+    return src;
+}
+
 bool llama_context::supports_embd_row() const {
     // the DFlash/DSpark decoder graphs read the device buffer
     if (model.arch != LLM_ARCH_DFLASH) {
         return false;
     }
 
-    const ggml_tensor * src = cparams.ctx_other ? cparams.ctx_other->get_layer_inp_dev() : nullptr;
+    const ggml_tensor * src = dflash_source(model, cparams.ctx_other);
     if (src == nullptr) {
         return false;
     }
@@ -2807,6 +2827,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     llama_context * inject_src     = has_embd_row ? cparams.ctx_other : nullptr;
     ggml_backend_t  inject_backend = nullptr;
     if (inject_src) {
+        // META has no events. Its producer synchronizes here and the draft
+        // synchronizes below before exposing the buffer for another batch.
         inject_backend = inject_src->ev_layer_inp_written ? backend_from_dev(inject_src->layer_inp_dev_dev) : nullptr;
         if (inject_backend) {
             // wait on the host: a device-side wait would stall our queue for the whole target batch,
@@ -2917,6 +2939,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
+                decode_io.logits_out += n_outputs*n_vocab*sizeof(float);
                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
             }
         }
@@ -2984,6 +3007,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         // [TAG_EXTRACT_TARGET_EMBEDDINGS]
+        if (model.arch == LLM_ARCH_DFLASH && ubatch.has_embd() && !ubatch.embd_row) {
+            decode_io.features_in += (uint64_t) ubatch.n_tokens*model.hparams.n_embd_inp_enc()*sizeof(float);
+        }
         bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
 
         // extract nextn embeddings before
@@ -3002,6 +3028,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 float * embd_nextn_out = embd_nextn.data + offset*n_embd;
 
                 GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
+                decode_io.nextn_out += n_rows*n_embd*sizeof(float);
                 ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
                 extract_all_idxs = extract_all_idxs || !masked;
             }
@@ -3305,6 +3332,7 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
         ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
         GGML_ASSERT(backend != nullptr);
         // Tensor-split backends require a zero source offset.
+        decode_io.features_out += nbytes;
         ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + dst_offset, 0, nbytes);
         extracted = true;
     }
@@ -3587,7 +3615,7 @@ llm_graph_params llama_context::graph_params(
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
         /*.layer_inp_dev =*/ layer_inp_dev,
-        /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
+        /*.layer_inp_src =*/ supports_embd_row() ? dflash_source(model, cparams.ctx_other) : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.w_scales    =*/ &model.w_scales,
@@ -5218,6 +5246,10 @@ uint32_t llama_n_rs_seq(const llama_context * ctx) {
 
 bool llama_uses_kv_rows(const llama_context * ctx) {
     return ctx->uses_kv_rows();
+}
+
+llama_decode_io llama_get_decode_io(const llama_context * ctx) {
+    return ctx->decode_io;
 }
 
 const llama_model * llama_get_model(const llama_context * ctx) {

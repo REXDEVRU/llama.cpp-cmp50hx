@@ -4,7 +4,7 @@ This fork targets Turing SM75 cards running Qwen4-35B-A3B and other GGUF models.
 
 - CUDA changes include signed DP4A for Q6_K, Q8_0 half conversion, IQ kernels, and small-batch matrix and gate/up dispatch tuned for SM75.
 - The CPU path includes AVX1 repacking for older Xeons. The fork also carries changes to memory management, recurrent state handling and speculative decoding.
-- The Linux build targets CUDA 7.5 compute capability with NCCL, OpenMP and RPC. Shared libraries are resolved relative to the executable.
+- The Linux build targets CUDA compute capability 7.5 with NCCL, OpenMP and RPC. Shared libraries are resolved relative to the executable.
 
 Build on the deployment host with CUDA, NCCL, CMake and Ninja installed. Set `CUDA_HOME` if the CUDA toolkit is outside the default path. The build script does not install files or manage a service.
 
@@ -13,6 +13,19 @@ JOBS=8 ./sm75/build-qwen4.sh
 python3 sm75/test-q6-signed.py
 ./build-sm75/bin/llama-server --version
 ```
+
+### DFlash2 experiments
+
+For one-slot DFlash2 with a seven-token draft, the server logs host phase times, logical transfer sizes and the number of completed rounds per verified prefix. Sampler state is cloned only when rollback can use it. The optional switches below are process-wide.
+
+| Environment variable | Effect |
+| --- | --- |
+| `LLAMA_DF7_VERIFY=auto` | Keep the eight-position draft graph and try verification prefixes of 5, 4 and 7. The controller measures 24 complete rounds per candidate before choosing by tokens per second. Fixed values `4`, `5` and `7` are also available. |
+| `LLAMA_DF7_LOCAL=1` | Let a single-device draft read a complete local replica of Qwen4 attention features with tensor parallelism. Unsupported layouts fall back to host copies. |
+| `LLAMA_DF7_CONV=1` | Fuse the two causal taps for F32 DFlash2 convolution with width 2048 and groups of 16. |
+| `GGML_SM75_Q6_MOE_MMVQ_MAX=4` | Test grouped MMQ above four rows for Q6_K experts on Turing. Values 4 through 8 are supported. The default is 8. This affects other models in the process and can change numerical results. |
+
+The default verifier uses the configured draft limit. Local replica reads and fused convolutions are opt-in. The existing `--spec-draft-sampling probabilistic` option applies only to requests with positive temperature. See [SM75 checks](sm75/README.md) for validation commands.
 
 The upstream README follows. Its release links and CI badges refer to ggml-org.
 

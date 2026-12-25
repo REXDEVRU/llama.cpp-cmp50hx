@@ -1316,6 +1316,45 @@ static bool ggml_cuda_internal_top_k_rows_supported(const ggml_tensor * op) {
         (op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
 }
 
+// Keep multiply and add separate to match the unfused graph. The previous
+// token is zero at each sequence boundary, including the first token.
+static __global__ void df7_conv_f32(const float * x, const float * coeff, const float * base,
+        float * out, int side, int block_size) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    const int i = t*2048 + c;
+    const int b = side*4096 + c;
+    const int d = t*512 + side*256 + c/16;
+    const float previous = t % block_size ? x[i - 2048] : 0.0f;
+    const float w0 = coeff[d] + base[b];
+    const float w1 = coeff[d + 128] + base[b + 2048];
+    out[i] = __fmul_rn(w0, x[i]) + __fmul_rn(w1, previous);
+}
+
+static bool df7_conv_supported(const ggml_tensor * op) {
+    const int side = op->op_params[GGML_INTERNAL_OP_PARAMS];
+    const int block = op->op_params[GGML_INTERNAL_OP_PARAMS + 1];
+    if (side < 0 || side > 1 || block < 1 || block > 8 || op->ne[0] != 2048 ||
+            op->ne[1] < 1 || op->ne[1] > 65535 || op->ne[1] % block || !ggml_is_matrix(op)) {
+        return false;
+    }
+    for (const auto * t : { op, (const ggml_tensor *) op->src[0], (const ggml_tensor *) op->src[1], (const ggml_tensor *) op->src[2] }) {
+        if (!t || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) {
+            return false;
+        }
+    }
+    return ggml_are_same_shape(op, op->src[0]) && op->src[1]->ne[0] == 512 &&
+            ggml_nelements(op->src[1]) == 512*op->ne[1] && ggml_nelements(op->src[2]) == 8192;
+}
+
+static void df7_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    GGML_ASSERT(df7_conv_supported(dst));
+    df7_conv_f32<<<dim3(8, dst->ne[1]), 256, 0, ctx.stream()>>>(
+            (const float *) dst->src[0]->data, (const float *) dst->src[1]->data,
+            (const float *) dst->src[2]->data, (float *) dst->data,
+            dst->op_params[GGML_INTERNAL_OP_PARAMS], dst->op_params[GGML_INTERNAL_OP_PARAMS + 1]);
+}
+
 struct ggml_cuda_internal_op {
     const char * id;
     bool (*supported)(const ggml_tensor * op);
@@ -1323,6 +1362,7 @@ struct ggml_cuda_internal_op {
 };
 
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
+    { "ggml_internal_df7_conv",      df7_conv_supported,                       df7_conv                        },
     { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
     { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
