@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <cstring>
 
-// The denoiser still sees eight positions. Only limit the prefix sent to the verifier.
+// Keep the trained block intact. Only the eight-position draft supports adaptive verification.
 struct df7_policy {
     struct sample {
         int rounds = 0;
@@ -11,12 +11,16 @@ struct df7_policy {
         int64_t us = 0;
         double rate() const { return us > 0 ? 1e6*tokens/us : 0; }
     };
-    sample by_length[8] = {};
+    sample by_length[16] = {};
     int limit = 7;
     bool adaptive = false;
 
-    void configure(const char * value) {
+    void configure(const char * value, int max_draft = 7) {
         *this = df7_policy{};
+        if (max_draft == 15) {
+            limit = 15;
+            return;
+        }
         if (!value) {
             return;
         }

@@ -27,6 +27,14 @@ int main() {
     assert(p.limit == 5);
     p.configure(nullptr);
     assert(p.limit == 7 && !p.adaptive && p.by_length[5].rounds == 0);
+    p.configure("auto", 15);
+    for (int i = 0; i < 80; ++i) {
+        p.observe(15, 15, 1200);
+        p.observe(14, 14, 900);
+    }
+    assert(!p.adaptive && p.limit == 15 && p.by_length[15].rounds == 80 && p.by_length[15].tokens == 1280);
+    p.configure(nullptr);
+    assert(p.limit == 7 && p.by_length[15].rounds == 0);
     df7_stats stats;
     stats.start = 100;
     stats.proposed = 7;

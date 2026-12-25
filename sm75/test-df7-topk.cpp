@@ -33,8 +33,8 @@ int main() {
     }
     std::mt19937 rng(7331);
     int checks = 0;
-    for (int rows : {1, 2, 3, 4, 5, 6, 7, 8}) {
-        for (int width : {4097, 248320}) {
+    for (int rows = 1; rows <= 16; ++rows) {
+        for (int width : {4097, 202048, 248320}) {
             auto ctx = ggml_init({1024*1024, nullptr, true});
             auto * src = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, rows);
             auto buf = ggml_backend_alloc_ctx_tensors(ctx, backend);

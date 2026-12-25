@@ -518,6 +518,7 @@ struct server_slot {
     // not in server_slot_stats to avoid copying to every task result
     std::vector<uint64_t> n_accepted_per_pos;
     bool track_df7 = false;
+    int df7_max = 7;
     df7_stats df7;
     llama_decode_io df7_tgt_start;
     llama_decode_io df7_dft_start;
@@ -567,7 +568,7 @@ struct server_slot {
         n_accepted_per_pos.clear();
         df7 = {};
         if (track_df7) {
-            df7.policy.configure(getenv("LLAMA_DF7_VERIFY"));
+            df7.policy.configure(getenv("LLAMA_DF7_VERIFY"), df7_max);
         }
 
         n_predict_max = -1;
@@ -918,21 +919,21 @@ struct server_slot {
             const auto target = llama_get_decode_io(ctx_tgt);
             const auto draft  = llama_get_decode_io(ctx_dft);
             const double bytes = 1.0/df7.rounds;
-            SLT_INF(*this, "DF7 bytes/round target_logits=%.0f features_out=%.0f features_in=%.0f draft_nextn=%.0f draft_logits=%.0f\n",
-                    (target.logits_out   - df7_tgt_start.logits_out)*bytes,
+            SLT_INF(*this, "DF%d bytes/round target_logits=%.0f features_out=%.0f features_in=%.0f draft_nextn=%.0f draft_logits=%.0f\n",
+                    df7_max, (target.logits_out - df7_tgt_start.logits_out)*bytes,
                     (target.features_out - df7_tgt_start.features_out)*bytes,
                     (draft.features_in   - df7_dft_start.features_in)*bytes,
                     (draft.nextn_out     - df7_dft_start.nextn_out)*bytes,
                     (draft.logits_out    - df7_dft_start.logits_out)*bytes);
             const double scale = 0.001/df7.rounds;
-            SLT_INF(*this, "DF7 host ms/round n=%d draft=%.3f verify=%.3f inject=%.3f sample=%.3f rollback=%.3f total=%.3f replays=%d\n",
-                    df7.rounds, df7.draft*scale, df7.verify*scale, df7.inject*scale, df7.sample*scale,
+            SLT_INF(*this, "DF%d host ms/round n=%d draft=%.3f verify=%.3f inject=%.3f sample=%.3f rollback=%.3f total=%.3f replays=%d\n",
+                    df7_max, df7.rounds, df7.draft*scale, df7.verify*scale, df7.inject*scale, df7.sample*scale,
                     df7.rollback*scale, df7.total*scale, df7.replays);
-            for (int k : {4, 5, 7}) {
+            for (int k : {4, 5, 7, 15}) {
                 const auto & s = df7.policy.by_length[k];
                 if (s.rounds) {
-                    SLT_INF(*this, "DF7 verify k=%d n=%d mean=%.3f ms=%.3f\n",
-                            k, s.rounds, (double) s.tokens/s.rounds, 0.001*s.us/s.rounds);
+                    SLT_INF(*this, "DF%d verify k=%d n=%d mean=%.3f ms=%.3f\n",
+                            df7_max, k, s.rounds, (double) s.tokens/s.rounds, 0.001*s.us/s.rounds);
                 }
             }
         }
@@ -1731,6 +1732,7 @@ private:
             slot.id      = i;
             slot.ctx_tgt = ctx_tgt;
             slot.ctx_dft = ctx_dft;
+            slot.df7_max = params_base.speculative.draft.n_max;
             slot.track_df7 = params_base.n_parallel == 1 && model_dft &&
                     llama_model_dflash_variant(model_dft) == LLAMA_DFLASH_VARIANT_DFLASH2 &&
                     !params_base.speculative.has_synth() &&
@@ -1739,7 +1741,8 @@ private:
                             return type == COMMON_SPECULATIVE_TYPE_NONE || type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
                                    type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
                         }) &&
-                    params_base.speculative.draft.n_max == 7 &&
+                    (slot.df7_max == 7 || (slot.df7_max == 15 && llama_model_n_embd(model_tgt) == 6656 &&
+                                           llama_model_n_embd(model_dft) == 6656)) &&
                     params_base.speculative.draft.n_min <= 4;
             slot.mem.init(ctx_tgt, ctx_dft);
             slot.spec    = spec.get();

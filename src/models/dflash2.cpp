@@ -83,7 +83,7 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
     // portable graph for other checkpoints and for reference comparisons.
     const char * fused = getenv("LLAMA_DF7_CONV");
     if (fused && std::strcmp(fused, "1") == 0 && kernel_size == 2 && group_size == 16 &&
-            block_size > 0 && block_size <= 8 && hidden_size == 2048 &&
+            block_size > 0 && ((hidden_size == 2048 && block_size <= 8) || (hidden_size == 6656 && block_size <= 16)) &&
             hidden->type == GGML_TYPE_F32 && dynamic->type == GGML_TYPE_F32 && base->type == GGML_TYPE_F32 &&
             dynamic->ne[0] == 4*n_groups && ggml_is_contiguous(base) && ggml_nelements(base) == 4*hidden_size) {
         ggml_tensor * args[] = { hidden, dynamic, base };

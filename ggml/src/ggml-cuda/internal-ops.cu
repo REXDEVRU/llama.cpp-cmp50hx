@@ -1318,23 +1318,25 @@ static bool ggml_cuda_internal_top_k_rows_supported(const ggml_tensor * op) {
 
 // Keep multiply and add separate to match the unfused graph. The previous
 // token is zero at each sequence boundary, including the first token.
+template<int width>
 static __global__ void df7_conv_f32(const float * x, const float * coeff, const float * base,
         float * out, int side, int block_size) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     const int t = blockIdx.y;
-    const int i = t*2048 + c;
-    const int b = side*4096 + c;
-    const int d = t*512 + side*256 + c/16;
-    const float previous = t % block_size ? x[i - 2048] : 0.0f;
+    const int i = t*width + c;
+    const int b = side*2*width + c;
+    const int d = (4*t + side*2)*(width/16) + c/16;
+    const float previous = t % block_size ? x[i - width] : 0.0f;
     const float w0 = coeff[d] + base[b];
-    const float w1 = coeff[d + 128] + base[b + 2048];
+    const float w1 = coeff[d + width/16] + base[b + width];
     out[i] = __fmul_rn(w0, x[i]) + __fmul_rn(w1, previous);
 }
 
 static bool df7_conv_supported(const ggml_tensor * op) {
     const int side = op->op_params[GGML_INTERNAL_OP_PARAMS];
     const int block = op->op_params[GGML_INTERNAL_OP_PARAMS + 1];
-    if (side < 0 || side > 1 || block < 1 || block > 8 || op->ne[0] != 2048 ||
+    if (side < 0 || side > 1 || block < 1 || !((op->ne[0] == 2048 && block <= 8) ||
+            (op->ne[0] == 6656 && block <= 16)) ||
             op->ne[1] < 1 || op->ne[1] > 65535 || op->ne[1] % block || !ggml_is_matrix(op)) {
         return false;
     }
@@ -1343,16 +1345,26 @@ static bool df7_conv_supported(const ggml_tensor * op) {
             return false;
         }
     }
-    return ggml_are_same_shape(op, op->src[0]) && op->src[1]->ne[0] == 512 &&
-            ggml_nelements(op->src[1]) == 512*op->ne[1] && ggml_nelements(op->src[2]) == 8192;
+    return ggml_are_same_shape(op, op->src[0]) && op->src[1]->ne[0] == op->ne[0]/4 &&
+            ggml_nelements(op->src[1]) == (op->ne[0]/4)*op->ne[1] && ggml_nelements(op->src[2]) == 4*op->ne[0];
+}
+
+template<int width>
+static void df7_conv_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    static_assert(width % 256 == 0);
+    df7_conv_f32<width><<<dim3(width/256, dst->ne[1]), 256, 0, ctx.stream()>>>(
+            (const float *) dst->src[0]->data, (const float *) dst->src[1]->data,
+            (const float *) dst->src[2]->data, (float *) dst->data,
+            dst->op_params[GGML_INTERNAL_OP_PARAMS], dst->op_params[GGML_INTERNAL_OP_PARAMS + 1]);
 }
 
 static void df7_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(df7_conv_supported(dst));
-    df7_conv_f32<<<dim3(8, dst->ne[1]), 256, 0, ctx.stream()>>>(
-            (const float *) dst->src[0]->data, (const float *) dst->src[1]->data,
-            (const float *) dst->src[2]->data, (float *) dst->data,
-            dst->op_params[GGML_INTERNAL_OP_PARAMS], dst->op_params[GGML_INTERNAL_OP_PARAMS + 1]);
+    if (dst->ne[0] == 6656) {
+        df7_conv_launch<6656>(ctx, dst);
+    } else {
+        df7_conv_launch<2048>(ctx, dst);
+    }
 }
 
 struct ggml_cuda_internal_op {

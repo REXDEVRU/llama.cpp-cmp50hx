@@ -614,7 +614,7 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
 int common_sampler_df7_top_k(const common_sampler * gsmpl, int rows) {
     const auto & p = gsmpl->params;
     static const auto defaults = common_params_sampling{}.samplers;
-    if (rows < 2 || rows > 8 || p.top_k < 1 || p.top_k > 127 || p.samplers != defaults ||
+    if (rows < 2 || rows > 16 || p.top_k < 1 || p.top_k > 127 || p.samplers != defaults ||
             gsmpl->grmr || !common_reasoning_budget_passthrough(gsmpl->rbudget, rows) ||
             p.n_probs || p.mirostat || p.reasoning_control || !p.logit_bias.empty() || p.ignore_eos ||
             p.penalty_repeat != 1.0f || p.penalty_freq != 0.0f || p.penalty_present != 0.0f ||

@@ -1895,7 +1895,8 @@ static ggml_tensor * dflash_source(const llama_model & model, const llama_contex
     }
     auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(src->buffer));
     if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_META &&
-            model.devices.size() == 1 && target->get_model().arch == LLM_ARCH_QWEN4EXP &&
+            model.devices.size() == 1 &&
+            (target->get_model().arch == LLM_ARCH_QWEN4EXP || target->get_model().arch == LLM_ARCH_MUSE_GLIMMER) &&
             llama_model_dflash_variant(&model) == LLAMA_DFLASH_VARIANT_DFLASH2) {
         const char * mode = getenv("LLAMA_DF7_LOCAL");
         if (mode && std::strcmp(mode, "1") == 0) {
@@ -2993,7 +2994,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
                 const bool compact = top_k_request > 0 && top_k_request <= 127 && !has_samplers &&
                     n_outputs_prev == 0 && n_outputs == n_outputs_all && n_outputs_all == n_tokens_all &&
-                    n_outputs <= 8 && ubatch.n_seqs_unq == 1 && t_logits->ne[0] == n_vocab && t_logits->ne[1] == n_outputs &&
+                    n_outputs <= 16 && ubatch.n_seqs_unq == 1 && t_logits->ne[0] == n_vocab && t_logits->ne[1] == n_outputs &&
                     std::is_sorted(balloc->get_out_ids().begin(), balloc->get_out_ids().end()) &&
                     df7_collect(backend_res, t_logits, top_k_request, n_outputs, logits_out, decode_io, df7_rows, vocab.get_suppress_tokens());
                 df7_width = compact ? top_k_request : 0;

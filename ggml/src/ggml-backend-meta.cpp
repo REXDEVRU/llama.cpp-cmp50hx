@@ -2191,7 +2191,7 @@ int ggml_backend_meta_topk(ggml_backend_t backend, const ggml_tensor * tensor, i
     if (!backend || !tensor || !tensor->buffer || !host || !ggml_backend_buffer_is_meta(tensor->buffer) ||
             ggml_backend_dev_type(ggml_backend_get_device(backend)) != GGML_BACKEND_DEVICE_TYPE_META ||
             tensor->type != GGML_TYPE_F32 || !ggml_is_contiguous(tensor) || !ggml_is_matrix(tensor) ||
-            k < 2 || k > 128 || tensor->ne[0] > INT32_MAX || tensor->ne[1] < 1 || tensor->ne[1] > 8) {
+            k < 2 || k > 128 || tensor->ne[0] > INT32_MAX || tensor->ne[1] < 1 || tensor->ne[1] > 16) {
         return 0;
     }
     const auto ss = ggml_backend_meta_get_split_state(tensor, false);

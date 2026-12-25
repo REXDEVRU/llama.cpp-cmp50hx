@@ -12464,22 +12464,25 @@ static void ggml_compute_forward_df7_conv(const ggml_compute_params * params, gg
     const auto * base = dst->src[2];
     const int side = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS);
     const int block = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 1);
-    GGML_ASSERT(side >= 0 && side < 2 && block >= 1 && block <= 8);
-    GGML_ASSERT(dst->ne[0] == 2048 && ggml_is_matrix(dst) && dst->ne[1] % block == 0);
+    const int64_t width = dst->ne[0];
+    const int64_t groups = width/16;
+    GGML_ASSERT(side >= 0 && side < 2 && block >= 1);
+    GGML_ASSERT((width == 2048 && block <= 8) || (width == 6656 && block <= 16));
+    GGML_ASSERT(ggml_is_matrix(dst) && dst->ne[1] % block == 0);
     GGML_ASSERT(x && coeff && base && ggml_are_same_shape(x, dst));
-    GGML_ASSERT(ggml_nelements(coeff) == 512*dst->ne[1] && ggml_nelements(base) == 8192);
+    GGML_ASSERT(ggml_nelements(coeff) == 4*groups*dst->ne[1] && ggml_nelements(base) == 4*width);
     GGML_ASSERT(x->type == GGML_TYPE_F32 && coeff->type == GGML_TYPE_F32 && base->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
     GGML_ASSERT(ggml_is_contiguous(x) && ggml_is_contiguous(coeff) && ggml_is_contiguous(base) && ggml_is_contiguous(dst));
     const auto * h = (const float *) x->data;
-    const auto * w = (const float *) base->data + side*4096;
-    const auto * d = (const float *) coeff->data + side*256;
+    const auto * w = (const float *) base->data + side*2*width;
+    const auto * d = (const float *) coeff->data + side*2*groups;
     const int64_t n = ggml_nelements(dst);
     for (int64_t i = n*params->ith/params->nth; i < n*(params->ith + 1)/params->nth; ++i) {
-        const int64_t c = i % 2048;
-        const int64_t t = i / 2048;
-        const int64_t j = t*512 + c/16;
-        const float prev = t % block ? h[i - 2048] : 0.0f;
-        ((float *) dst->data)[i] = (d[j] + w[c])*h[i] + (d[j + 128] + w[c + 2048])*prev;
+        const int64_t c = i % width;
+        const int64_t t = i / width;
+        const int64_t j = t*4*groups + c/16;
+        const float prev = t % block ? h[i - width] : 0.0f;
+        ((float *) dst->data)[i] = (d[j] + w[c])*h[i] + (d[j + groups] + w[c + width])*prev;
     }
 }
 
