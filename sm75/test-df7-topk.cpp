@@ -33,7 +33,7 @@ int main() {
     }
     std::mt19937 rng(7331);
     int checks = 0;
-    for (int rows : {2, 5, 8}) {
+    for (int rows : {1, 2, 3, 4, 5, 6, 7, 8}) {
         for (int width : {4097, 248320}) {
             auto ctx = ggml_init({1024*1024, nullptr, true});
             auto * src = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, rows);
@@ -47,8 +47,13 @@ int main() {
                 std::iota(first, first + width, -width/2);
                 std::shuffle(first, first + width, rng);
             }
-            ggml_backend_tensor_set(src, logits.data(), 0, ggml_nbytes(src));
-            for (int k : {2, 21, 128}) {
+            // Reuse the allocation with new winners before each copy.
+            for (int k : {2, 21, 128, 2}) {
+                for (int r = 0; r < rows; ++r) {
+                    auto first = logits.begin() + r*width;
+                    std::rotate(first, first + 1, first + width);
+                }
+                ggml_backend_tensor_set(src, logits.data(), 0, ggml_nbytes(src));
                 std::vector<ggml_topk_pair> out(3*rows*k);
                 const size_t bytes = out.size()*sizeof(out[0]);
                 if (ggml_backend_meta_topk(backend, src, k, out.data(), bytes - 1) != 0 ||

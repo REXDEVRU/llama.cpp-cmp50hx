@@ -24,6 +24,9 @@ For one-slot DFlash2 with a seven-token draft, the server logs host phase times,
 | `LLAMA_DF7_LOCAL=1` | Let a single-device draft read a complete local replica of Qwen4 attention features with tensor parallelism. Unsupported layouts fall back to host copies. |
 | `LLAMA_DF7_CONV=1` | Fuse the two causal taps for F32 DFlash2 convolution with width 2048 and groups of 16. |
 | `GGML_SM75_Q6_MOE_TILE=1` | Use a four-warp Q6_K expert tile for 5 to 8 rows of input on SM75. Supports F32 output and optional plain SwiGLU. Other paths retain the generic kernel. |
+| `GGML_SM75_Q6_PROJECT=1` | Specialize Q6_K gate/up and down for the 256-wide expert shard. Down uses two independent 16-lane reductions per warp. |
+| `GGML_SM75_Q6_PAIR=1` | Pair repeated Q6_K expert assignments across ranks. With `GGML_SM75_Q6_PROJECT=1`, pair only gate/up and use fixed down. |
+| `GGML_SM75_Q8_PAIR=1` | Pair Q8_0 assignments on 128- and 256-wide expert shards with signed byte dot products. |
 | `LLAMA_DF7_GPU_TOP_K=1` | Select candidates on each CUDA vocabulary shard during DF7 verification. Merge candidates on the host and keep the original sampling chain and RNG. |
 | `GGML_SM75_Q6_MOE_MMVQ_MAX=4` | Test grouped MMQ above four rows for Q6_K experts on Turing. Values 4 through 8 are supported. The default is 8. This affects other models in the process and can change numerical results. |
 

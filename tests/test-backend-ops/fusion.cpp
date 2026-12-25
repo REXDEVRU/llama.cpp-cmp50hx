@@ -1,4 +1,5 @@
 #include "common.h"
+#include "sm75-routing.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -5244,6 +5245,16 @@ void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
 
 void add_sm75_q6_fusion(test_cases_t & cases) {
     for (int n : {1, 2, 3, 4, 5, 6, 7, 8}) {
+        for (ggml_type type : {GGML_TYPE_Q6_K, GGML_TYPE_Q8_0}) {
+            for (bool skip : {false, true}) {
+                cases.emplace_back(new sm75_routing<test_mul_mat_fusion>(type, GGML_GLU_OP_SWIGLU,
+                    n, 256, 2048, true, 64, 8, true, false, true, false, {1, 1}, skip));
+                if (type == GGML_TYPE_Q8_0 && n >= 5) {
+                    cases.emplace_back(new sm75_routing<test_mul_mat_fusion>(type, GGML_GLU_OP_SWIGLU,
+                        n, 128, 2048, true, 64, 8, true, false, true, false, {1, 1}, skip));
+                }
+            }
+        }
         for (bool bias : {false, true}) {
             cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q6_K, GGML_GLU_OP_SWIGLU, n, 128, 512,
                 false, 1, 1, false, bias, true, false, {1, 1}));

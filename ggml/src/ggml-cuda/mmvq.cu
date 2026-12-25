@@ -1287,12 +1287,21 @@ static __global__ void mul_mat_vec_q(
     }
 }
 
+#if defined(GGML_CUDA_SM75_Q6_SIGNED_DOT) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "sm75-moe.cuh"
+
+static bool sm75_flag(const char * name) {
+    const char * flag = std::getenv(name);
+    return flag && flag[0] == '1' && !flag[1];
+}
+#endif
+
 // Dedicated MoE multi-token kernel.
 // Grid: (ceil(nrows_x / c_rows_per_block), nchannels_dst)
 // Block: (warp_size, ncols_dst) - each warp handles one token independently.
 // No shared memory reduction needed since each warp works alone.
 // This kernel has few compiled configurations, so the type of dst is a template parameter.
-template <ggml_type type, int c_rows_per_block, bool has_fusion, ggml_type type_dst, bool sm75_tile = false>
+template <ggml_type type, int c_rows_per_block, bool has_fusion, ggml_type type_dst, bool sm75_tile = false, bool paired = false>
 __launch_bounds__(get_mmvq_mmid_max_batch_for_device<type>()*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q_moe(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion,
@@ -1350,7 +1359,7 @@ static __global__ void mul_mat_vec_q_moe(
     const uint32_t token_idx = sm75_tile ? blockIdx.z : threadIdx.y;
     const int row0 = c_rows_per_block*(sm75_tile ? blockIdx.x*4 + threadIdx.y : blockIdx.x);
     if constexpr (sm75_tile) {
-        static_assert(type == GGML_TYPE_Q6_K && type_dst == GGML_TYPE_F32 && c_rows_per_block == 2);
+        static_assert((type == GGML_TYPE_Q6_K || (paired && type == GGML_TYPE_Q8_0)) && type_dst == GGML_TYPE_F32 && c_rows_per_block == 2);
         if (uint32_t(row0) >= nrows_x) {
             return;
         }
@@ -1382,6 +1391,25 @@ static __global__ void mul_mat_vec_q_moe(
     const block_q8_1 * y = ((const block_q8_1 *) vy) + channel_y*stride_channel_y + token_idx*stride_col_y;
     const int kbx_offset  = channel_x*stride_channel_x + row0*stride_row_x;
 
+#if defined(GGML_CUDA_SM75_Q6_SIGNED_DOT) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (paired) {
+        const int self = token_idx*8 + channel_dst;
+        const int other = sm75_partner(ids, ids_stride, ncols_dst, id, self);
+        if (other < 0) {
+            return;
+        }
+        if (other != self) {
+            const int rank = other % 8;
+            const int token = other / 8;
+            const auto * y2 = (const block_q8_1 *) vy + fastmodulo(rank, nchannels_y)*stride_channel_y + token*stride_col_y;
+            sm75_pair_rows<type, has_fusion>(vx, vgate, y, y2,
+                dst + channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0,
+                dst + rank*stride_channel_dst + token*stride_col_dst + row0,
+                kbx_offset, stride_row_x, blocks_per_row_x);
+            return;
+        }
+    }
+#endif
     // partial sum for each thread
     float tmp[c_rows_per_block] = {0.0f};
     float tmp_gate[c_rows_per_block] = {0.0f};
@@ -1416,7 +1444,13 @@ static __global__ void mul_mat_vec_q_moe(
 
     // Write results
     if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
-        float result = tmp[threadIdx.x];
+        // Constant indices keep the singleton branch of the paired kernel in registers.
+        float result;
+        if constexpr (paired) {
+            result = threadIdx.x == 0 ? tmp[0] : tmp[1];
+        } else {
+            result = tmp[threadIdx.x];
+        }
         if constexpr (has_fusion) {
             const uint32_t bias_idx = channel_x*stride_channel_dst + row0 + threadIdx.x;
 
@@ -1429,7 +1463,12 @@ static __global__ void mul_mat_vec_q_moe(
                 result += x_bias[bias_idx];
             }
             if (use_gate) {
-                float gate_value = tmp_gate[threadIdx.x];
+                float gate_value;
+                if constexpr (paired) {
+                    gate_value = threadIdx.x == 0 ? tmp_gate[0] : tmp_gate[1];
+                } else {
+                    gate_value = tmp_gate[threadIdx.x];
+                }
                 if constexpr (type == GGML_TYPE_NVFP4) {
                     if (gate_scale) {
                         gate_value *= gate_scale[channel_x];
@@ -1615,6 +1654,43 @@ static void mul_mat_vec_q_switch_ncols_dst(
     const bool has_ids = ids != nullptr;
 
     if (has_ids && ncols_dst > 1) {
+#if defined(GGML_CUDA_SM75_Q6_SIGNED_DOT) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        if constexpr (type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0) {
+            static const bool pair = sm75_flag(type == GGML_TYPE_Q6_K ? "GGML_SM75_Q6_PAIR" : "GGML_SM75_Q8_PAIR");
+            static const bool project = type == GGML_TYPE_Q6_K && sm75_flag("GGML_SM75_Q6_PROJECT");
+            const bool gate = fusion.gate != nullptr;
+            const int hidden = gate ? nrows_x : ncols_x;
+            if ((pair || project) && cc == GGML_CUDA_CC_TURING && warp_size == 32 &&
+                    ncols_dst >= 5 && ncols_dst <= 8 && nchannels_dst == 8 && ids_stride >= 8 &&
+                    type_dst == GGML_TYPE_F32 && !fusion.shared_up && !fusion.x_bias && !fusion.gate_bias &&
+                    !fusion.x_scale && !fusion.gate_scale && (!gate || fusion.glu_op == GGML_GLU_OP_SWIGLU) &&
+                    (gate ? ncols_x == 2048 && nchannels_y == 1 : nrows_x == 2048 && nchannels_y == 8) &&
+                    (hidden == 256 || (type == GGML_TYPE_Q8_0 && hidden == 128)) &&
+                    stride_row_x == ncols_x/ggml_blck_size(type) && stride_channel_x == nrows_x*stride_row_x) {
+                // For short down rows a pair search can cost more than a second weight load.
+                if (pair && (!project || gate)) {
+                    const ggml_cuda_kernel_launch_params params(dim3(nrows_x/8, 8, ncols_dst), dim3(32, 4), 0, stream);
+                    auto kernel = gate ? mul_mat_vec_q_moe<type, 2, true,  GGML_TYPE_F32, true, true>
+                                       : mul_mat_vec_q_moe<type, 2, false, GGML_TYPE_F32, true, true>;
+                    ggml_cuda_kernel_launch(kernel, params,
+                        vx, vy, ids, fusion, (float *) dst, ncols_x, nchannels_y_fd, nrows_x,
+                        stride_row_x, stride_col_y, stride_col_dst, stride_channel_x, stride_channel_y,
+                        stride_channel_dst, ncols_dst, ids_stride);
+                } else if constexpr (type == GGML_TYPE_Q6_K) {
+                    const ggml_cuda_kernel_launch_params params(dim3(nrows_x/(gate ? 4 : 8), 8, ncols_dst), dim3(128), 0, stream);
+                    auto kernel = gate ? sm75_q6_project<true> : sm75_q6_project<false>;
+                    ggml_cuda_kernel_launch(kernel, params, vx, fusion.gate, (const block_q8_1 *) vy, ids,
+                        (float *) dst, ids_stride, stride_col_y, stride_channel_y, stride_col_dst, stride_channel_dst);
+                }
+                static const bool reported = [] {
+                    GGML_LOG_INFO("SM75: using %s MoE %s\n", ggml_type_name(type), pair && project ? "gate pairs and fixed down" : pair ? "pairs" : "fixed projections");
+                    return true;
+                }();
+                GGML_UNUSED(reported);
+                return;
+            }
+        }
+#endif
         if constexpr (type == GGML_TYPE_Q6_K) {
             static const bool tiled = [] {
                 const char * flag = std::getenv("GGML_SM75_Q6_MOE_TILE");
