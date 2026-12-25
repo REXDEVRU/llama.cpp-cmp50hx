@@ -93,6 +93,10 @@
 #include <string>
 #include <vector>
 
+#if defined(__linux__) && !defined(__ANDROID__) && defined(GGML_USE_NCCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+#include "ggml-cuda/sm75-nccl.cuh"
+#endif
+
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
 #include "ggml-backend-dl.h"
 #include <nvml.h>
@@ -1784,6 +1788,19 @@ static void ggml_backend_cuda_comm_init_nccl(ggml_backend_cuda_comm_context * re
 
     const size_t n = ret->dev_ids.size();
     ret->comms.resize(n);
+#if defined(__linux__) && !defined(__ANDROID__) && defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+    if (n == 3 && ggml_cuda_env_flag("GGML_SM75_NCCL_LOCAL") &&
+        std::all_of(ret->dev_ids.begin(), ret->dev_ids.end(), [&](int id) {
+            return info.devices[id].cc == GGML_CUDA_CC_TURING;
+        })) {
+        if (ggml_cuda_nccl_local_tp3(ret->comms.data(), ret->dev_ids.data())) {
+            GGML_LOG_INFO("%s: NCCL TP3 initialized with local NUMA workers\n", __func__);
+            ret->try_allreduce = ggml_backend_cuda_comm_try_allreduce_nccl;
+            return;
+        }
+        GGML_LOG_WARN("%s: local NCCL setup unavailable, using ncclCommInitAll\n", __func__);
+    }
+#endif
     ncclResult_t rc = ncclCommInitAll(ret->comms.data(), (int) n, ret->dev_ids.data());
     if (rc == ncclSuccess) {
         ret->try_allreduce = ggml_backend_cuda_comm_try_allreduce_nccl;

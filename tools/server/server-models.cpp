@@ -1383,6 +1383,11 @@ void server_models::load(const std::string & name, const load_options & opts) {
             const size_t eq = kv.find('=');
             set_child_env(child_env, kv.substr(0, eq), eq == std::string::npos ? "" : kv.substr(eq + 1));
         }
+        std::string local;
+        if (opts.role != SERVER_ROLE_DOWNLOAD &&
+                inst.meta.preset.get_option(COMMON_ARG_PRESET_SM75_NCCL_LOCAL, local)) {
+            set_child_env(child_env, "GGML_SM75_NCCL_LOCAL", common_arg_utils::is_truthy(local) ? "1" : "0");
+        }
         std::string locality;
         if (opts.role != SERVER_ROLE_DOWNLOAD &&
                 inst.meta.preset.get_option(COMMON_ARG_PRESET_NCCL_SHM_LOCALITY, locality)) {
