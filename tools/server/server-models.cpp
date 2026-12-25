@@ -1383,10 +1383,14 @@ void server_models::load(const std::string & name, const load_options & opts) {
             const size_t eq = kv.find('=');
             set_child_env(child_env, kv.substr(0, eq), eq == std::string::npos ? "" : kv.substr(eq + 1));
         }
-        std::string interleave;
+        std::string locality;
         if (opts.role != SERVER_ROLE_DOWNLOAD &&
-                inst.meta.preset.get_option(COMMON_ARG_PRESET_NCCL_INTERLEAVE, interleave)) {
-            set_child_env(child_env, "GGML_SM75_NCCL_INTERLEAVE", common_arg_utils::is_truthy(interleave) ? "1" : "0");
+                inst.meta.preset.get_option(COMMON_ARG_PRESET_NCCL_SHM_LOCALITY, locality)) {
+            if (locality == "1" || locality == "2") {
+                set_child_env(child_env, "NCCL_SHM_LOCALITY", locality);
+            } else {
+                SRV_WRN("invalid nccl-shm-locality for model '%s', expected 1 or 2, ignoring\n", name.c_str());
+            }
         }
         child_env.push_back(std::string(SERVER_ENV_ROUTER_PORT) + "=" + std::to_string(base_params.port));
 

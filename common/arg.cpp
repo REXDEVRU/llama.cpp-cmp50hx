@@ -5026,10 +5026,10 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
     ).set_env(COMMON_ARG_PRESET_LOAD_ON_STARTUP).set_preset_only());
 
     args.push_back(common_arg(
-        {"nccl-numa-interleave"}, "0|1",
-        "interleave NCCL worker allocations on dual-node Linux SM75 TP3 hosts",
+        {"nccl-shm-locality"}, "1|2",
+        "NCCL shared memory buffers in the model worker (1: sender, 2: receiver)",
         [](common_params &, int) { /* preset only */ }
-    ).set_env(COMMON_ARG_PRESET_NCCL_INTERLEAVE).set_preset_only());
+    ).set_env(COMMON_ARG_PRESET_NCCL_SHM_LOCALITY).set_preset_only());
 
     args.push_back(common_arg(
         {"stop-timeout"}, "SECONDS",
