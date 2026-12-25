@@ -256,3 +256,8 @@ struct llama_decode_io {
     uint64_t nextn_out    = 0;
 };
 LLAMA_API llama_decode_io llama_get_decode_io(const llama_context * ctx);
+
+// Internal opt-in for one DF7 verification batch. A compact result replaces
+// raw logits only when the server can apply top-k before all other samplers.
+LLAMA_API void llama_df7_set_top_k(llama_context * ctx, int k);
+LLAMA_API const llama_token_data * llama_df7_candidates(llama_context * ctx, int idx, size_t * count);

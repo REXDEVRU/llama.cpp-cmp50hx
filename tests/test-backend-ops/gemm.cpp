@@ -2192,6 +2192,9 @@ test_cases_t make_sm75_q6_cases() {
         cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 128, n, 2048, {1, 1}, {1, 1}));
         for (bool broadcast : {false, true}) {
             cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K, GGML_TYPE_F32, 16, 8, broadcast, 64, n, 512));
+            if (n >= 5 && n <= 8) {
+                cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K, GGML_TYPE_F32, 16, 8, broadcast, 66, n, 2048));
+            }
         }
     }
     return cases;

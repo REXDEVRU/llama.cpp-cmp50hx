@@ -55,6 +55,9 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
 // get the underlying llama_sampler_chain
 struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 
+// Returns zero when verification needs the full vocabulary.
+int common_sampler_df7_top_k(const common_sampler * gsmpl, int rows);
+
 // extended sampling implementation:
 //
 // - set logits

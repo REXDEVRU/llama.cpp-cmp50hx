@@ -273,6 +273,16 @@ struct llama_sampler * common_reasoning_budget_init(
     return common_reasoning_budget_init_state(vocab, start_seqs, end_seqs, forced_tokens, budget, initial_state);
 }
 
+bool common_reasoning_budget_passthrough(const llama_sampler * smpl, int rows) {
+    if (!smpl) {
+        return true;
+    }
+    const auto * ctx = (const common_reasoning_budget_ctx *) smpl->ctx;
+    // A start tag can also re-arm the budget within the batch.
+    return ctx->budget >= rows && (ctx->state == REASONING_BUDGET_IDLE || ctx->state == REASONING_BUDGET_DONE ||
+            (ctx->state == REASONING_BUDGET_COUNTING && ctx->remaining >= rows));
+}
+
 common_reasoning_budget_state common_reasoning_budget_get_state(const struct llama_sampler * smpl) {
     if (!smpl) {
         return REASONING_BUDGET_IDLE;

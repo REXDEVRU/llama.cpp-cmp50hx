@@ -4324,8 +4324,15 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+static void ggml_backend_cuda_df7_topk(ggml_backend_t backend, const ggml_tensor * src, int k, int offset, void * host) {
+    ggml_cuda_df7_topk(*(ggml_backend_cuda_context *) backend->context, src, k, offset, host);
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_cuda_df7_topk") == 0) {
+        return (void *) ggml_backend_cuda_df7_topk;
+    }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }

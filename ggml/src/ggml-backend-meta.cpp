@@ -2187,6 +2187,67 @@ static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tens
     }
 }
 
+int ggml_backend_meta_topk(ggml_backend_t backend, const ggml_tensor * tensor, int k, void * host, size_t capacity) {
+    if (!backend || !tensor || !tensor->buffer || !host || !ggml_backend_buffer_is_meta(tensor->buffer) ||
+            ggml_backend_dev_type(ggml_backend_get_device(backend)) != GGML_BACKEND_DEVICE_TYPE_META ||
+            tensor->type != GGML_TYPE_F32 || !ggml_is_contiguous(tensor) || !ggml_is_matrix(tensor) ||
+            k < 2 || k > 128 || tensor->ne[0] > INT32_MAX || tensor->ne[1] < 1 || tensor->ne[1] > 8) {
+        return 0;
+    }
+    const auto ss = ggml_backend_meta_get_split_state(tensor, false);
+    if (ss.n_segments != 1 || ss.nr[0] != 1 ||
+            (ss.axis != GGML_BACKEND_SPLIT_AXIS_0 && ss.axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED)) {
+        return 0;
+    }
+
+    using topk_fn = void (*)(ggml_backend_t, const ggml_tensor *, int, int, void *);
+    struct shard {
+        ggml_backend_t backend;
+        const ggml_tensor * local;
+        topk_fn launch;
+        int offset;
+    };
+    shard shards[8];
+    int count = 0;
+    int64_t offset = 0;
+    const size_t n = ss.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED ? 1 : ggml_backend_meta_n_backends(backend);
+    const size_t bytes = k*tensor->ne[1]*sizeof(ggml_topk_pair);
+    // Validate the entire plan before queueing any copies to the caller's buffer.
+    for (size_t j = 0; j < n; ++j) {
+        auto * b = ggml_backend_meta_simple_backend(backend, j);
+        auto * t = ggml_backend_meta_buffer_simple_tensor(tensor, j);
+        if (!t || !b) {
+            return 0;
+        }
+        if (!t->ne[0]) {
+            continue;
+        }
+        auto * dev = ggml_backend_get_device(b);
+        if (count == 8 || capacity < (count + 1)*bytes || t->ne[0] < k || !t->data || !t->buffer ||
+                t->type != tensor->type || !ggml_is_matrix(t) || !ggml_is_contiguous(t) ||
+                t->ne[1] != tensor->ne[1] || t->ne[0] > tensor->ne[0] - offset ||
+                ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer)) != dev) {
+            return 0;
+        }
+        auto * reg = ggml_backend_dev_backend_reg(dev);
+        auto fn = (topk_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_df7_topk");
+        if (!fn) {
+            return 0;
+        }
+        shards[count++] = { b, t, fn, int(offset) };
+        offset += t->ne[0];
+    }
+    if (offset != tensor->ne[0]) {
+        return 0;
+    }
+    for (int j = 0; j < count; ++j) {
+        const auto & s = shards[j];
+        s.launch(s.backend, s.local, k, s.offset, (char *) host + j*bytes);
+    }
+    ggml_backend_synchronize(backend);
+    return count;
+}
+
 static void ggml_backend_meta_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
     GGML_ASSERT(offset == 0);

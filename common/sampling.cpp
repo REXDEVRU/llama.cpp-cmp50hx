@@ -1,4 +1,5 @@
 #include "sampling.h"
+#include "../src/llama-ext.h"
 
 #include "common.h"
 #include "fit.h"
@@ -132,6 +133,13 @@ struct common_sampler {
     }
 
     void set_logits(struct llama_context * ctx, int idx) {
+        size_t n = 0;
+        if (const auto * data = llama_df7_candidates(ctx, idx, &n)) {
+            cur.assign(data, data + n);
+            cur_p = { cur.data(), n, -1, true };
+            return;
+        }
+
         const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
         const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
         const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
@@ -601,6 +609,24 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
 
         common_memory_breakdown_print(ctx);
     }
+}
+
+int common_sampler_df7_top_k(const common_sampler * gsmpl, int rows) {
+    const auto & p = gsmpl->params;
+    static const auto defaults = common_params_sampling{}.samplers;
+    if (rows < 2 || rows > 8 || p.top_k < 1 || p.top_k > 127 || p.samplers != defaults ||
+            gsmpl->grmr || !common_reasoning_budget_passthrough(gsmpl->rbudget, rows) ||
+            p.n_probs || p.mirostat || p.reasoning_control || !p.logit_bias.empty() || p.ignore_eos ||
+            p.penalty_repeat != 1.0f || p.penalty_freq != 0.0f || p.penalty_present != 0.0f ||
+            p.dry_multiplier != 0.0f || p.top_n_sigma > 0.0f) {
+        return 0;
+    }
+    // With plain greedy decoding the winner of each shard and its runner-up
+    // are sufficient. Keep the runner-up to detect ties at the maximum.
+    if (p.temp == 0.0f && p.dynatemp_range == 0.0f && p.typ_p == 1.0f && p.xtc_probability == 0.0f) {
+        return 1;
+    }
+    return p.top_k;
 }
 
 struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {

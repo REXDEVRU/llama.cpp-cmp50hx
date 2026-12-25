@@ -1473,6 +1473,9 @@ enum llama_pooling_type llama_context::pooling_type() const {
 }
 
 float * llama_context::get_logits() {
+    if (!df7_rows.empty()) {
+        return nullptr;
+    }
     output_reorder();
 
     return logits.data;
@@ -1508,6 +1511,9 @@ int64_t llama_context::output_resolve_row(int32_t i) const {
 }
 
 float * llama_context::get_logits_ith(int32_t i) {
+    if (!df7_rows.empty()) {
+        return nullptr;
+    }
     output_reorder();
 
     try {
@@ -2354,6 +2360,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
 int llama_context::encode(const llama_batch_ext & batch_inp) {
     auto compute_lock = lock_compute();
+    df7_rows.clear();
+    df7_top_k = 0;
 
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
@@ -2622,8 +2630,52 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
+// Each shard contributes k+1 entries. A duplicate in the winning prefix
+// (including its boundary) requires the full CPU partial_sort tie behavior.
+static bool df7_collect(ggml_backend_t backend, ggml_tensor * tensor, int k, int rows, float * scratch,
+                        llama_decode_io & io, std::vector<llama_token_data> & result,
+                        const std::vector<llama_token> & suppress) {
+    const int stride = k + 1;
+    const size_t capacity = rows*tensor->ne[0]*sizeof(float);
+    const int shards = ggml_backend_meta_topk(backend, tensor, stride, scratch, capacity);
+    if (!shards) {
+        return false;
+    }
+    io.logits_out += shards*rows*stride*sizeof(ggml_topk_pair);
+    std::vector<llama_token_data> candidates(shards*stride);
+    result.reserve(k*rows);
+    for (int r = 0; r < rows; ++r) {
+        for (int j = 0; j < shards; ++j) {
+            for (int c = 0; c < stride; ++c) {
+                ggml_topk_pair pair;
+                const size_t index = (j*rows + r)*stride + c;
+                memcpy(&pair, (const char *) scratch + index*sizeof(pair), sizeof(pair));
+                if (!std::isfinite(pair.logit) || pair.id < 0 || pair.id >= tensor->ne[0]) {
+                    result.clear();
+                    return false;
+                }
+                candidates[j*stride + c] = { pair.id, pair.logit, 0.0f };
+            }
+        }
+        std::partial_sort(candidates.begin(), candidates.begin() + stride, candidates.end(),
+                          [](const llama_token_data & a, const llama_token_data & b) { return a.logit > b.logit; });
+        for (int i = 0; i < k; ++i) {
+            if (candidates[i].logit == candidates[i+1].logit ||
+                    std::find(suppress.begin(), suppress.end(), candidates[i].id) != suppress.end()) {
+                result.clear();
+                return false;
+            }
+        }
+        result.insert(result.end(), candidates.begin(), candidates.begin() + k);
+    }
+    return true;
+}
+
 int llama_context::decode(const llama_batch_ext & batch_inp) {
     auto compute_lock = lock_compute();
+    df7_rows.clear();
+    const int top_k_request = df7_top_k;
+    df7_top_k = 0;
 
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
@@ -2939,8 +2991,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                decode_io.logits_out += n_outputs*n_vocab*sizeof(float);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                const bool compact = top_k_request > 0 && top_k_request <= 127 && !has_samplers &&
+                    n_outputs_prev == 0 && n_outputs == n_outputs_all && n_outputs_all == n_tokens_all &&
+                    n_outputs <= 8 && ubatch.n_seqs_unq == 1 && t_logits->ne[0] == n_vocab && t_logits->ne[1] == n_outputs &&
+                    std::is_sorted(balloc->get_out_ids().begin(), balloc->get_out_ids().end()) &&
+                    df7_collect(backend_res, t_logits, top_k_request, n_outputs, logits_out, decode_io, df7_rows, vocab.get_suppress_tokens());
+                df7_width = compact ? top_k_request : 0;
+                if (!compact) {
+                    decode_io.logits_out += n_outputs*n_vocab*sizeof(float);
+                    ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                }
             }
         }
 
@@ -5246,6 +5306,20 @@ uint32_t llama_n_rs_seq(const llama_context * ctx) {
 
 bool llama_uses_kv_rows(const llama_context * ctx) {
     return ctx->uses_kv_rows();
+}
+
+void llama_df7_set_top_k(llama_context * ctx, int k) {
+    ctx->df7_top_k = k;
+}
+
+const llama_token_data * llama_df7_candidates(llama_context * ctx, int idx, size_t * count) {
+    if (ctx->df7_rows.empty()) {
+        return nullptr;
+    }
+    // Only contiguous, all-output, single-sequence batches are eligible.
+    GGML_ASSERT(idx >= 0 && (size_t) idx*ctx->df7_width < ctx->df7_rows.size());
+    *count = ctx->df7_width;
+    return ctx->df7_rows.data() + idx*(*count);
 }
 
 llama_decode_io llama_get_decode_io(const llama_context * ctx) {

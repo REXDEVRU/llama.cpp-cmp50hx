@@ -2,6 +2,7 @@
 #include "common-reduce.cuh"
 #include "argsort.cuh"
 #include "top-k.cuh"
+#include "ggml-meta-replica.h"
 
 // Adjusted implementation thresholds from #28547, can be overridden at build time
 #ifndef GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC
@@ -289,6 +290,29 @@ static void top_k_radix_cuda(
         src += (size_t) ncols * iter_nrows;
         dst += (size_t) k     * iter_nrows;
     }
+}
+
+static __global__ void df7_gather_topk(const float * logits, const int * ids, ggml_topk_pair * dst,
+                                         int width, int k, int offset) {
+    const int row = blockIdx.x;
+    if (threadIdx.x < k) {
+        const int i = row*k + threadIdx.x;
+        const int col = ids[i];
+        dst[i] = { offset + col, logits[(size_t) row*width + col] };
+    }
+}
+
+void ggml_cuda_df7_topk(ggml_backend_cuda_context & ctx, const ggml_tensor * src, int k, int offset, void * host) {
+    ggml_cuda_set_device(ctx.device);
+    const int rows = src->ne[1];
+    const int width = src->ne[0];
+    const float * logits = (const float *) src->data;
+    ggml_cuda_pool_alloc<int> ids(ctx.pool(), rows*k);
+    ggml_cuda_pool_alloc<ggml_topk_pair> pairs(ctx.pool(), rows*k);
+    top_k_radix_cuda(ctx.pool(), logits, ids.get(), width, rows, k, ctx.stream());
+    df7_gather_topk<<<rows, 128, 0, ctx.stream()>>>(logits, ids.get(), pairs.get(), width, k, offset);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaMemcpyAsync(host, pairs.get(), rows*k*sizeof(ggml_topk_pair), cudaMemcpyDeviceToHost, ctx.stream()));
 }
 
 static void top_k_argsort_cuda(

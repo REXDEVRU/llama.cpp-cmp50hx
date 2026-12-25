@@ -5149,6 +5149,15 @@ private:
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         df7_stats * phase = slots.size() == 1 && slots[0].df7.start ? &slots[0].df7 : nullptr;
+        static const bool gpu_top_k = [] {
+            const char * flag = getenv("LLAMA_DF7_GPU_TOP_K");
+            return flag && flag[0] == '1' && !flag[1];
+        }();
+        if (phase && gpu_top_k && has_output && !slots[0].spec_is_replay &&
+                slots[0].spec_draft_q.empty() && common_speculative_get_synth_probs(spec.get()).empty()) {
+            const int k = common_sampler_df7_top_k(slots[0].smpl.get(), batch.view.size());
+            llama_df7_set_top_k(ctx_tgt, k);
+        }
         const int64_t t_verify = phase ? ggml_time_us() : 0;
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {

@@ -1292,7 +1292,7 @@ static __global__ void mul_mat_vec_q(
 // Block: (warp_size, ncols_dst) - each warp handles one token independently.
 // No shared memory reduction needed since each warp works alone.
 // This kernel has few compiled configurations, so the type of dst is a template parameter.
-template <ggml_type type, int c_rows_per_block, bool has_fusion, ggml_type type_dst>
+template <ggml_type type, int c_rows_per_block, bool has_fusion, ggml_type type_dst, bool sm75_tile = false>
 __launch_bounds__(get_mmvq_mmid_max_batch_for_device<type>()*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q_moe(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion,
@@ -1315,7 +1315,7 @@ static __global__ void mul_mat_vec_q_moe(
 
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
 
-    const bool shared_expert = has_fusion && fusion.shared_up && blockIdx.y == gridDim.y - 1;
+    const bool shared_expert = !sm75_tile && has_fusion && fusion.shared_up && blockIdx.y == gridDim.y - 1;
     if (shared_expert) {
         vx = fusion.shared_up;
         dst = (dst_t *) fusion.shared_dst;
@@ -1345,8 +1345,19 @@ static __global__ void mul_mat_vec_q_moe(
         }
     }
 
-    const uint32_t token_idx   = threadIdx.y;
-    const int      row0        = c_rows_per_block*blockIdx.x;
+    // The Q6_K tile keeps four warps on adjacent rows of the same expert and token.
+    // Keep the original lane partition and reduction order for each pair of rows.
+    const uint32_t token_idx = sm75_tile ? blockIdx.z : threadIdx.y;
+    const int row0 = c_rows_per_block*(sm75_tile ? blockIdx.x*4 + threadIdx.y : blockIdx.x);
+    if constexpr (sm75_tile) {
+        static_assert(type == GGML_TYPE_Q6_K && type_dst == GGML_TYPE_F32 && c_rows_per_block == 2);
+        if (uint32_t(row0) >= nrows_x) {
+            return;
+        }
+        use_gate = has_fusion;
+        active_glu = GGML_GLU_OP_SWIGLU;
+        x_bias = gate_bias = nullptr;
+    }
     const int      blocks_per_row_x = ncols_x / qk;
     constexpr int  blocks_per_iter  = vdr * warp_size / qi;
 
@@ -1604,6 +1615,31 @@ static void mul_mat_vec_q_switch_ncols_dst(
     const bool has_ids = ids != nullptr;
 
     if (has_ids && ncols_dst > 1) {
+        if constexpr (type == GGML_TYPE_Q6_K) {
+            static const bool tiled = [] {
+                const char * flag = std::getenv("GGML_SM75_Q6_MOE_TILE");
+                return flag && flag[0] == '1' && !flag[1];
+            }();
+            if (tiled && cc == GGML_CUDA_CC_TURING && warp_size == 32 && ncols_dst >= 5 && ncols_dst <= 8 &&
+                    type_dst == GGML_TYPE_F32 && nrows_x % 2 == 0 && !fusion.shared_up &&
+                    !fusion.x_bias && !fusion.gate_bias && !fusion.x_scale && !fusion.gate_scale &&
+                    (!fusion.gate || fusion.glu_op == GGML_GLU_OP_SWIGLU)) {
+                const dim3 grid((nrows_x + 7)/8, nchannels_dst, ncols_dst);
+                const ggml_cuda_kernel_launch_params params(grid, dim3(32, 4), 0, stream);
+                auto kernel = fusion.gate ? mul_mat_vec_q_moe<type, 2, true,  GGML_TYPE_F32, true>
+                                          : mul_mat_vec_q_moe<type, 2, false, GGML_TYPE_F32, true>;
+                ggml_cuda_kernel_launch(kernel, params,
+                    vx, vy, ids, fusion, (float *) dst, ncols_x, nchannels_y_fd, nrows_x,
+                    stride_row_x, stride_col_y, stride_col_dst, stride_channel_x, stride_channel_y,
+                    stride_channel_dst, ncols_dst, ids_stride);
+                static const bool reported = [] {
+                    GGML_LOG_INFO("SM75: using tiled Q6_K MoE verification\n");
+                    return true;
+                }();
+                GGML_UNUSED(reported);
+                return;
+            }
+        }
         // Multi-token MUL_MAT_ID path - dedicated MoE kernel
         mul_mat_vec_q_moe_launch<type>(
             vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, nrows_x,
