@@ -93,6 +93,12 @@
 #include <string>
 #include <vector>
 
+#if defined(__linux__) && defined(GGML_USE_NCCL) && !defined(__ANDROID__)
+#include <linux/mempolicy.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
 #include "ggml-backend-dl.h"
 #include <nvml.h>
@@ -1784,7 +1790,37 @@ static void ggml_backend_cuda_comm_init_nccl(ggml_backend_cuda_comm_context * re
 
     const size_t n = ret->dev_ids.size();
     ret->comms.resize(n);
-    ncclResult_t rc = ncclCommInitAll(ret->comms.data(), (int) n, ret->dev_ids.data());
+    ncclResult_t rc;
+#if defined(SYS_get_mempolicy) && defined(SYS_set_mempolicy) && defined(__linux__) && !defined(__ANDROID__)
+    const bool sm75_tp3 = n == 3 && ggml_cuda_env_flag("GGML_SM75_NCCL_INTERLEAVE") &&
+        std::all_of(ret->dev_ids.begin(), ret->dev_ids.end(), [&](int id) {
+            return info.devices[id].cc == GGML_CUDA_CC_TURING;
+        });
+    if (sm75_tp3) {
+        // NCCL proxy threads inherit the caller's policy at creation. They may
+        // allocate the SHM buffers lazily, after ncclCommInitAll returns.
+        int mode = -1;
+        unsigned long nodes = 0;
+        constexpr unsigned long bits = sizeof(nodes) * CHAR_BIT;
+        const bool changed =
+            syscall(SYS_get_mempolicy, &mode, nullptr, 0UL, nullptr, 0UL) == 0 && mode == MPOL_DEFAULT &&
+            syscall(SYS_get_mempolicy, nullptr, &nodes, bits, nullptr, MPOL_F_MEMS_ALLOWED) == 0 && nodes == 3UL &&
+            syscall(SYS_set_mempolicy, MPOL_INTERLEAVE, &nodes, bits) == 0;
+        rc = ncclCommInitAll(ret->comms.data(), (int) n, ret->dev_ids.data());
+        if (changed) {
+            // Never continue model loading with an unintended memory policy.
+            if (syscall(SYS_set_mempolicy, MPOL_DEFAULT, nullptr, 0UL) != 0) {
+                GGML_ABORT("failed to restore NUMA policy after NCCL init");
+            }
+            GGML_LOG_INFO("%s: NCCL worker NUMA interleave 0,1, caller policy restored\n", __func__);
+        } else {
+            GGML_LOG_WARN("%s: NCCL interleave skipped, keeping current NUMA policy\n", __func__);
+        }
+    } else
+#endif
+    {
+        rc = ncclCommInitAll(ret->comms.data(), (int) n, ret->dev_ids.data());
+    }
     if (rc == ncclSuccess) {
         ret->try_allreduce = ggml_backend_cuda_comm_try_allreduce_nccl;
         return;

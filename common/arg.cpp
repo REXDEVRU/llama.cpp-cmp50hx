@@ -5026,6 +5026,12 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
     ).set_env(COMMON_ARG_PRESET_LOAD_ON_STARTUP).set_preset_only());
 
     args.push_back(common_arg(
+        {"nccl-numa-interleave"}, "0|1",
+        "interleave NCCL worker allocations on dual-node Linux SM75 TP3 hosts",
+        [](common_params &, int) { /* preset only */ }
+    ).set_env(COMMON_ARG_PRESET_NCCL_INTERLEAVE).set_preset_only());
+
+    args.push_back(common_arg(
         {"stop-timeout"}, "SECONDS",
         "in server router mode, force-kill model instance after this many seconds of graceful shutdown",
         [](common_params &, int) { /* unused */ }
