@@ -5316,10 +5316,16 @@ const llama_token_data * llama_df7_candidates(llama_context * ctx, int idx, size
     if (ctx->df7_rows.empty()) {
         return nullptr;
     }
-    // Only contiguous, all-output, single-sequence batches are eligible.
-    GGML_ASSERT(idx >= 0 && (size_t) idx*ctx->df7_width < ctx->df7_rows.size());
+    // All tokens are outputs in batch order. Match output_resolve_row for
+    // negative indices without exposing the compact buffer as raw logits.
+    GGML_ASSERT(ctx->df7_width > 0 && ctx->df7_rows.size() % ctx->df7_width == 0);
+    const int rows = int(ctx->df7_rows.size()/ctx->df7_width);
+    const int row = idx < 0 ? rows + idx : idx;
+    if (row < 0 || row >= rows) {
+        return nullptr;
+    }
     *count = ctx->df7_width;
-    return ctx->df7_rows.data() + idx*(*count);
+    return ctx->df7_rows.data() + row*(*count);
 }
 
 llama_decode_io llama_get_decode_io(const llama_context * ctx) {
