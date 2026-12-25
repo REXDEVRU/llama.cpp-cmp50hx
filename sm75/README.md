@@ -60,3 +60,23 @@ Two independent settings are available to router presets. The defaults inherit t
 This path requires Linux with CUDA 13+, three SM75 devices spanning host nodes 0 and 1, both nodes allowed, and the default caller policy. Failed preflight, thread creation or binding falls back to ncclCommInitAll. An error in blocking rank initialization uses NCCL_CHECK in the affected worker to avoid joining peers that can be waiting for it. To revert, remove both options and reload the preset. The settings do not enable P2P, force a protocol or change channel counts.
 
 For verification, check just the two variables in the model worker environment. Inspect /proc/<worker-pid>/numa_maps after warm-up, counting each large /dev/shm/nccl-* object once. Expect two buffers on node 0 and four on node 1 for two channels and a 1+2 GPU topology. Compare output hash and draft counts at identical seed, target, draft, TP, context, batch and input. Record prefill and generation separately. Compare the interval from the latest kernel start to the latest kernel end across ranks for each collective. This includes synchronization and NCCL work.
+
+## Muse Q8_0 prefill on SM75
+
+Two opt-in worker presets target the 56-SM CMP 50HX tensor split with local FFN widths 6912/6144/6912 and prefill batches of 768 and 512. Each defaults to off.
+
+* `sm75-muse-q8 = 1` sets `GGML_SM75_MUSE_Q8=1`. Four consecutive Q8_0 projections of the same 6656-wide F32 input (two 2048 and two 128 outputs) share a single Q8_1 conversion. Each MMQ still owns its output and original Stream-K partition. Noncontiguous tensors, other shapes, concurrent streams and disabled fusion take the regular path.
+* `sm75-muse-proj = 1` sets `GGML_SM75_MUSE_PROJ=1`. The output and down projections use 128 by 128 whole tiles for K of 2048, 6144 or 6912 and M of 6656. The original launch also assigns one block per tile at 312 or 208 tiles on 56 SMs. The kernel uses the existing int8 MMA loop and scale order. Decode and tail batches use the original dispatch.
+
+Compare every output byte for two different activations per graph, including fallback batches 511 and 16. Run on an idle SM75 worker with the local shared libraries.
+
+```bash
+set -eo pipefail
+b="$PWD/build-sm75/bin"
+g++ -std=c++17 -O2 -Iggml/include sm75/test-muse-q8.cpp -L"$b" -lggml -lggml-base -Wl,-rpath,"$b" -o "$b/test-muse-q8"
+for f in 0 1; do
+    GGML_SM75_MUSE_Q8="$f" GGML_SM75_MUSE_PROJ="$f" "$b/test-muse-q8" | sha256sum
+done
+```
+
+The two hashes must match. Also check a TP3 trace for fewer `quantize_mmq_q8_1` launches, `muse_q8_proj` grids of 6x52 and 4x52 and unchanged collective counts. Compare time to the last NCCL entry across ranks separately from collective completion. For DF15 replay the same uncached long request, checking response hash, token counts, acceptance and peak memory before enabling either option. Disable either option with 0 and reload the worker.
