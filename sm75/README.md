@@ -80,3 +80,20 @@ done
 ```
 
 The two hashes must match. Also check a TP3 trace for fewer `quantize_mmq_q8_1` launches, `muse_q8_proj` grids of 6x52 and 4x52 and unchanged collective counts. Compare time to the last NCCL entry across ranks separately from collective completion. For DF15 replay the same uncached long request, checking response hash, token counts, acceptance and peak memory before enabling either option. Disable either option with 0 and reload the worker.
+
+## Muse SM75 post-AllReduce normalization and prefill copies
+
+The following two presets are independent and disabled by default. Scope them to the Muse worker. Leave NCCL reduction precision, rank order, placement and the existing Q8 presets unchanged.
+
+* `sm75-muse-norm = 1` sets `GGML_SM75_MUSE_NORM=1`. For 6656-wide contiguous FP32 activations with 512 or 768 rows on SM75 TP3, the CUDA backend can consume the first three operations after a BF16 AllReduce. The normal RMSNorm kernel reads the private BF16 sum, applies the FP32 weight and adds the residual. Each rank must validate before submission. The original FP32 expansion and graph run on a miss.
+* `sm75-muse-upload = 1` sets `GGML_SM75_MUSE_UPLOAD=1`. Large mirrored prefill inputs enqueue three host-to-device copies before waiting for completion. Synchronous Q8_0 KV exports of 128 to 8192 rows with a 136-byte shard and 272-byte output pitch use a contiguous transfer followed by host interleaving. The temporary host allocation is at most 1088 KiB per call.
+
+With three idle cards and a shared SM75 build, compare each output byte with the original reduction and graph, including zero contributors, fallback shapes and interleaved checkpoint ranges.
+
+```bash
+b="$PWD/build-sm75/bin"
+g++ -std=c++17 -O2 -Iggml/include sm75/test-muse-norm.cpp -L"$b" -lggml -lggml-base -Wl,-rpath,"$b" -o "$b/test-muse-norm"
+GGML_SM75_NCCL_LOCAL=1 NCCL_SHM_LOCALITY=1 GGML_SM75_MUSE_NORM=1 GGML_SM75_MUSE_UPLOAD=1 "$b/test-muse-norm"
+```
+
+For the server check, compare the tokens, full response digest and DFlash acceptance with the same uncached prompt. Check the BF16-input RMS kernels, the union of large upload intervals, and the number and duration of checkpoint transfers with Nsight Systems. Compare boundaries with and without checkpoints separately. Disable either option with 0 and reload the preset.

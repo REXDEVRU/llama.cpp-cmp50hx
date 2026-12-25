@@ -1751,6 +1751,23 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
             GGML_ASSERT(offset_j == chunk_size_full);
         } break;
         case GGML_BACKEND_SPLIT_AXIS_MIRRORED: {
+            // Optional synchronous fan-out. The backend must finish all reads of data before returning.
+            if (n_bufs == 3 && offset == 0 && size >= 1024*1024 && size == ggml_nbytes(tensor) &&
+                    ggml_is_contiguous(tensor) && (tensor->type == GGML_TYPE_F16 || tensor->type == GGML_TYPE_F32)) {
+                ggml_tensor * dsts[3];
+                for (size_t j = 0; j < 3; ++j) {
+                    dsts[j] = ggml_backend_meta_buffer_simple_tensor(tensor, j);
+                }
+                const auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(dsts[0]->buffer));
+                if (dev) {
+                    using set_fn = bool (*)(ggml_tensor **, size_t, const void *, size_t);
+                    auto set = (set_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev),
+                                                                          "ggml_backend_set_mirrored");
+                    if (set && set(dsts, 3, data, size)) {
+                        break;
+                    }
+                }
+            }
             for (size_t j = 0; j < n_bufs; j++) {
                 ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
                 ggml_backend_tensor_set(simple_tensor, data, offset, size);
@@ -2074,6 +2091,10 @@ struct ggml_backend_meta_context {
 
     void *                               comm_ctx       = nullptr;
     ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
+    // Optional fused collective. Returns a common consumed prefix of the following
+    // subgraphs, or zero without submitting work when the pattern is unsupported.
+    using reduce_prefix_fn = int (*)(void *, ggml_tensor **, ggml_cgraph **);
+    reduce_prefix_fn reduce_prefix = nullptr;
 
     ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) {
         const size_t n_devs = ggml_backend_meta_dev_n_devs(meta_dev);
@@ -2105,6 +2126,10 @@ struct ggml_backend_meta_context {
                 ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
                     ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_tensor");
             GGML_ASSERT(comm_allreduce != nullptr);
+            if (n_devs == 3) {
+                reduce_prefix = (reduce_prefix_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
+                    ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_reduce_prefix");
+            }
         }
     }
 
@@ -2816,16 +2841,29 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     };
 
 
+    int skip = 0;
     for (size_t i = 0; i < backend_ctx->n_subgraphs; i++) {
         for (size_t j = 0; j < n_backends; j++) {
             auto & bcj = backend_ctx->backend_configs[j];
-            const ggml_status status = ggml_backend_graph_compute_async(bcj.backend, bcj.cgraphs[i].cgraph_main);
+            ggml_cgraph * graph = bcj.cgraphs[i].cgraph_main;
+            ggml_cgraph suffix;
+            if (skip) {
+                GGML_ASSERT(skip < graph->n_nodes);
+                // Keep the original use counts and never reuse a full graph by UID for a suffix.
+                suffix = *graph;
+                suffix.nodes += skip;
+                suffix.n_nodes -= skip;
+                suffix.uid = 0;
+                graph = &suffix;
+            }
+            const ggml_status status = ggml_backend_graph_compute_async(bcj.backend, graph);
             if (status != GGML_STATUS_SUCCESS) {
                 return status;
             }
         }
 
         if (n_backends > 1 && i < backend_ctx->n_subgraphs - 1) {
+            skip = 0;
             bool backend_allreduce_success = false;
             if (backend_ctx->comm_ctx) {
                 std::vector<ggml_tensor *> nodes;
@@ -2835,7 +2873,20 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     ggml_cgraph * cgraph_ij = bcj.cgraphs[i].cgraph_main;
                     nodes.push_back(cgraph_ij->nodes[cgraph_ij->n_nodes-1]);
                 }
-                backend_allreduce_success = backend_ctx->comm_allreduce(backend_ctx->comm_ctx, nodes.data());
+                if (backend_ctx->reduce_prefix && nodes[0]->ne[0] == 6656 && nodes[0]->ne[1] >= 512) {
+                    ggml_cgraph * next[3];
+                    bool single_use = true;
+                    for (size_t j = 0; j < 3; ++j) {
+                        auto & graphs = backend_ctx->backend_configs[j].cgraphs;
+                        ggml_cgraph * prev = graphs[i].cgraph_main;
+                        single_use &= ggml_node_has_n_uses(prev, prev->n_nodes - 1, 1);
+                        next[j] = graphs[i + 1].cgraph_main;
+                    }
+                    if (single_use) {
+                        skip = backend_ctx->reduce_prefix(backend_ctx->comm_ctx, nodes.data(), next);
+                    }
+                }
+                backend_allreduce_success = skip != 0 || backend_ctx->comm_allreduce(backend_ctx->comm_ctx, nodes.data());
             }
 
             if (!backend_allreduce_success) {

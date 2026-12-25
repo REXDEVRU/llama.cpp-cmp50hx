@@ -124,8 +124,8 @@ struct rms_norm_convert_dst {
 
 // x and dst are float or nv_bfloat16, mul is float, add is float or the type of x
 // T_convert block_q8_1: also write dst as q8_1 rows in the MMVQ src1 layout, same bits as quantize_q8_1
-template <typename T, int block_size, int vpt, bool do_vec, bool do_multiply = false, bool do_add = false, bool do_scale = false, typename T_add = float, typename T_convert = void>
-static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *     x,
+template <typename T, int block_size, int vpt, bool do_vec, bool do_multiply = false, bool do_add = false, bool do_scale = false, typename T_add = float, typename T_convert = void, typename T_in = T>
+static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T_in *  x,
                                     T *           dst,
                                     const int     ncols,
                                     const int     nchannels,
@@ -170,7 +170,7 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
     // grid.y and grid.z are clamped to the CUDA limit, iterate over the excess channels/samples
     for (int sample = blockIdx.z; sample < nsamples; sample += gridDim.z) {
         for (int channel = blockIdx.y; channel < nchannels; channel += gridDim.y) {
-            const T * xc   = x   + sample*stride_sample + channel*stride_channel + row*stride_row;
+            const T_in * xc = x   + sample*stride_sample + channel*stride_channel + row*stride_row;
             T       * dstc = dst + ((sample*nchannels + channel)*nrows + row)*ncols;
 
             [[maybe_unused]] const float * mulc = nullptr;
@@ -543,6 +543,23 @@ static void group_norm_f32_cuda(
         const dim3 block_dims(1024, 1, 1);
         group_norm_f32<1024><<<num_groups, block_dims, block_dims.x > WARP_SIZE ? 2 * 32 * sizeof(float): 0, stream>>>(x, dst, group_size, ne_elements, eps);
     }
+}
+
+// Same vector width, reduction tree and FP32 residual as rms_norm_f32_dispatch for width 6656.
+// Read the BF16 NCCL sum directly while the caller still owns the pool allocation.
+void ggml_cuda_muse_post_norm(const nv_bfloat16 * sum, ggml_tensor * const * nodes, cudaStream_t stream) {
+    constexpr int width = 6656;
+    const int rows = nodes[0]->ne[1];
+    float eps;
+    memcpy(&eps, nodes[0]->op_params, sizeof(eps));
+    const auto one = init_fastdiv_values(1);
+    const auto cols = init_fastdiv_values(width);
+    const float * weight = (const float *) nodes[1]->src[1]->data;
+    const float * residual = (const float *) nodes[2]->src[1]->data;
+    rms_norm_f32<float, 1024, 4, true, true, true, false, float, void, nv_bfloat16>
+        <<<rows, 1024, 32*sizeof(float), stream>>>(sum, (float *) nodes[2]->data, width, 1, 1, width, 0, 0, eps,
+            weight, 0, 0, 0, cols, one, one, one,
+            residual, width, 0, 0, cols, init_fastdiv_values(rows), one, one);
 }
 
 #define RMS_NORM_LAUNCH(BLOCK_SIZE, VPT, VEC) \

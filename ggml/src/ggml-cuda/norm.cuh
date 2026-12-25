@@ -18,6 +18,8 @@ static __device__ __forceinline__ float4 rms_norm_load4(const T * x, const int i
     }
 }
 
+void ggml_cuda_muse_post_norm(const nv_bfloat16 * sum, ggml_tensor * const * nodes, cudaStream_t stream);
+
 void ggml_cuda_op_norm(ggml_backend_cuda_context & ctx,
                        ggml_tensor *               dst,
                        ggml_tensor *               mul = nullptr,

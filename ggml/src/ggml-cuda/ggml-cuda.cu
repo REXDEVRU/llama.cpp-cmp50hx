@@ -1281,6 +1281,23 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    // Muse Q8_0 KV checkpoints interleave two 128-element head shards on
+    // the host. A pitched transfer to pageable memory can stage every row
+    // separately. Copy the contiguous shard once, then fill only our half.
+    static const bool compact = ggml_cuda_env_flag("GGML_SM75_MUSE_UPLOAD");
+    constexpr size_t row = 4 * sizeof(block_q8_0);
+    if (compact && tensor->type == GGML_TYPE_Q8_0 && size == row && stride_tensor == row &&
+            stride_data == 2*row && n_copies >= 128 && n_copies <= 8192 &&
+            ggml_cuda_info().devices[ctx->device].cc == GGML_CUDA_CC_TURING) {
+        std::vector<uint8_t> shard(n_copies * row);
+        CUDA_CHECK(cudaMemcpyAsync(shard.data(), (const char *) tensor->data + offset, shard.size(),
+                                   cudaMemcpyDeviceToHost, cudaStreamPerThread));
+        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        for (size_t i = 0; i < n_copies; ++i) {
+            memcpy((char *) data + i*stride_data, shard.data() + i*row, row);
+        }
+        return;
+    }
     CUDA_CHECK(cudaMemcpy2DAsync(
         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1582,7 +1599,7 @@ struct ggml_backend_cuda_comm_context {
 // AllReduce via NCCL. F32 tensors are reduced as FP32 if they are small and as BF16 if they are large
 // (bandwidth-bound), then converted back to FP32. F16 and BF16 tensors are reduced in their own type.
 static bool ggml_backend_cuda_comm_allreduce_nccl(
-        ggml_backend_cuda_comm_context * comm_ctx, struct ggml_tensor ** tensors) {
+        ggml_backend_cuda_comm_context * comm_ctx, struct ggml_tensor ** tensors, ggml_cgraph ** post = nullptr) {
     const ggml_type type = tensors[0]->type;
 
     ncclDataType_t nccl_type;
@@ -1666,7 +1683,11 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
         ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
 
         ggml_cuda_set_device(cuda_ctx->device);
-        to_fp32(tmp[i].get(), (float *) tensors[i]->data, ne, cuda_ctx->stream());
+        if (post) {
+            ggml_cuda_muse_post_norm(tmp[i].get(), post[i]->nodes, cuda_ctx->stream());
+        } else {
+            to_fp32(tmp[i].get(), (float *) tensors[i]->data, ne, cuda_ctx->stream());
+        }
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -4345,11 +4366,92 @@ static void ggml_backend_cuda_df7_topk(ggml_backend_t backend, const ggml_tensor
     ggml_cuda_df7_topk(*(ggml_backend_cuda_context *) backend->context, src, k, offset, host);
 }
 
+// Preserve the synchronous tensor_set contract, but queue all three copies before
+// waiting. No peer access, registration, persistent scratch or stream changes.
+static bool ggml_cuda_set_mirrored(ggml_tensor ** dsts, size_t count, const void * data, size_t size) {
+    if (count != 3 || (dsts[0]->ne[1] != 768 && dsts[0]->ne[1] != 512) ||
+            (dsts[0]->type == GGML_TYPE_F32 && dsts[0]->ne[0] != 6656)) {
+        return false;
+    }
+    int devices[3];
+    for (size_t j = 0; j < count; ++j) {
+        const auto * t = dsts[j];
+        if (!t->buffer || !ggml_backend_buft_is_cuda(t->buffer->buft) ||
+                ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
+                !ggml_is_contiguous(t) || ggml_nbytes(t) != size || !t->data || t->view_src) {
+            return false;
+        }
+        devices[j] = ((ggml_backend_cuda_buffer_context *) t->buffer->context)->device;
+        if (ggml_cuda_info().devices[devices[j]].cc != GGML_CUDA_CC_TURING) {
+            return false;
+        }
+    }
+    for (size_t j = 0; j < count; ++j) {
+        ggml_cuda_set_device(devices[j]);
+        CUDA_CHECK(cudaMemcpyAsync(dsts[j]->data, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
+    }
+    for (size_t j = 0; j < count; ++j) {
+        ggml_cuda_set_device(devices[j]);
+        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    }
+    return true;
+}
+
+#ifdef GGML_USE_NCCL
+static int ggml_cuda_comm_reduce_prefix(void * opaque, ggml_tensor ** tensors, ggml_cgraph ** next) {
+    auto * comm = static_cast<ggml_backend_cuda_comm_context *>(opaque);
+    if (comm->try_allreduce != ggml_backend_cuda_comm_try_allreduce_nccl || comm->backends.size() != 3 ||
+            comm->world_size || ggml_cuda_fusion_disabled() || ggml_cuda_graph_opt_enabled()) {
+        return 0;
+    }
+    // Validate every rank before the first enqueue. A rank with no attention
+    // heads still contributes zeros through the normal NCCL path.
+    for (int j = 0; j < 3; ++j) {
+        auto * ctx = (ggml_backend_cuda_context *) comm->backends[j]->context;
+        const ggml_tensor * x = tensors[j];
+        const ggml_cgraph * g = next[j];
+        if (ggml_cuda_info().devices[ctx->device].cc != GGML_CUDA_CC_TURING ||
+                !ctx->stream_context().concurrent_events.empty() || x->type != GGML_TYPE_F32 ||
+                !ggml_is_matrix(x) || !ggml_is_contiguous(x) || x->ne[0] != 6656 ||
+                (x->ne[1] != 768 && x->ne[1] != 512) || x->ne[1] != tensors[0]->ne[1] ||
+                g->n_nodes <= 3 || !ggml_can_fuse(g, 0, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD })) {
+            return 0;
+        }
+        auto * const * n = g->nodes;
+        if (n[0]->src[0] != x || n[1]->src[0] != n[0] || n[2]->src[0] != n[1] ||
+                !n[1]->src[1] || !n[2]->src[1] || !ggml_are_same_shape(x, n[0]) || !ggml_are_same_shape(x, n[2]->src[1]) ||
+                !ggml_is_vector(n[1]->src[1]) || n[1]->src[1]->ne[0] != 6656) {
+            return 0;
+        }
+        for (auto * t : {n[0], n[1], n[2], n[1]->src[1], n[2]->src[1]}) {
+            if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || !t->data || (uintptr_t) t->data % 16) {
+                return 0;
+            }
+        }
+        // The F32 reduction slot can be reused by the output: the only live
+        // reduction input at this point is the private BF16 NCCL buffer.
+        const int output = 2;
+        if (!ggml_cuda_check_fusion_memory_ranges(g, 0, 3, &output, 1, x, true)) {
+            return 0;
+        }
+    }
+    return ggml_backend_cuda_comm_allreduce_nccl(comm, tensors, next) ? 3 : 0;
+}
+#endif
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_cuda_df7_topk") == 0) {
         return (void *) ggml_backend_cuda_df7_topk;
     }
+    if (strcmp(name, "ggml_backend_set_mirrored") == 0 && ggml_cuda_env_flag("GGML_SM75_MUSE_UPLOAD")) {
+        return (void *) ggml_cuda_set_mirrored;
+    }
+#ifdef GGML_USE_NCCL
+    if (strcmp(name, "ggml_backend_comm_reduce_prefix") == 0 && ggml_cuda_env_flag("GGML_SM75_MUSE_NORM")) {
+        return (void *) ggml_cuda_comm_reduce_prefix;
+    }
+#endif
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }

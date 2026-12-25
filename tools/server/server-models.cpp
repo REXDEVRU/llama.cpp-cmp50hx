@@ -1383,6 +1383,16 @@ void server_models::load(const std::string & name, const load_options & opts) {
             const size_t eq = kv.find('=');
             set_child_env(child_env, kv.substr(0, eq), eq == std::string::npos ? "" : kv.substr(eq + 1));
         }
+        std::string muse_norm;
+        if (opts.role != SERVER_ROLE_DOWNLOAD &&
+                inst.meta.preset.get_option(COMMON_ARG_PRESET_SM75_MUSE_NORM, muse_norm)) {
+            set_child_env(child_env, "GGML_SM75_MUSE_NORM", common_arg_utils::is_truthy(muse_norm) ? "1" : "0");
+        }
+        std::string muse_upload;
+        if (opts.role != SERVER_ROLE_DOWNLOAD &&
+                inst.meta.preset.get_option(COMMON_ARG_PRESET_SM75_MUSE_UPLOAD, muse_upload)) {
+            set_child_env(child_env, "GGML_SM75_MUSE_UPLOAD", common_arg_utils::is_truthy(muse_upload) ? "1" : "0");
+        }
         std::string muse_q8;
         if (opts.role != SERVER_ROLE_DOWNLOAD &&
                 inst.meta.preset.get_option(COMMON_ARG_PRESET_SM75_MUSE_Q8, muse_q8)) {

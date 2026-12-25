@@ -5026,6 +5026,18 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
     ).set_env(COMMON_ARG_PRESET_LOAD_ON_STARTUP).set_preset_only());
 
     args.push_back(common_arg(
+        {"sm75-muse-norm"}, "0|1",
+        "fuse SM75 BF16 NCCL output with Muse RMS normalization and residual",
+        [](common_params &, int) { /* preset only */ }
+    ).set_env(COMMON_ARG_PRESET_SM75_MUSE_NORM).set_preset_only());
+
+    args.push_back(common_arg(
+        {"sm75-muse-upload"}, "0|1",
+        "overlap replicated inputs and compact Muse KV checkpoint copies on SM75 TP3",
+        [](common_params &, int) { /* preset only */ }
+    ).set_env(COMMON_ARG_PRESET_SM75_MUSE_UPLOAD).set_preset_only());
+
+    args.push_back(common_arg(
         {"sm75-muse-q8"}, "0|1",
         "reuse quantized Q8_0 MMQ inputs for Muse prefill (SM75 TP3 shapes)",
         [](common_params &, int) { /* preset only */ }
