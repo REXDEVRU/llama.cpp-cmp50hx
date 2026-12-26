@@ -15,6 +15,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <map>
@@ -1754,6 +1755,16 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             return;
         }
 
+        static const bool walk = [] {
+            const char * flag = std::getenv("GGML_SM75_MUSE_WALK");
+            return flag && std::strcmp(flag, "1") == 0;
+        }();
+        const bool greedy_walk = walk && !params.probabilistic && params.p_min == 0.0f &&
+                n_seq == 2 && params.n_max == 15 && selector_top_k == 16 && n_embd_dec == 6656;
+        if (greedy_walk) {
+            llama_df7_request_walk(ctx_dft);
+        }
+
         // decode all sequence's noise block in a single batch
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
@@ -1761,6 +1772,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             return;
         }
 
+        const llama_token * ids = greedy_walk ? llama_df7_draft_ids(ctx_dft) : nullptr;
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_block_beg[seq_id] < 0) {
                 continue;
@@ -1772,6 +1784,15 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             auto & result = *dp.result;
 
+            if (ids) {
+                // Use the physical block index, including when slot 1 drafts alone.
+                const llama_token * first = ids + (beg/16)*15;
+                result.insert(result.end(), first, first + 15);
+                if (result.size() < (size_t) params.n_min) {
+                    result.clear();
+                }
+                continue;
+            }
             const float * lattice = llama_get_embeddings_nextn(ctx_dft);
             GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
 

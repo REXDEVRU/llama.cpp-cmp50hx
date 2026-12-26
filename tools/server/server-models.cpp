@@ -1393,6 +1393,16 @@ void server_models::load(const std::string & name, const load_options & opts) {
                 inst.meta.preset.get_option(COMMON_ARG_PRESET_SM75_MUSE_DRAFT, muse_draft)) {
             set_child_env(child_env, "GGML_SM75_MUSE_DRAFT", common_arg_utils::is_truthy(muse_draft) ? "1" : "0");
         }
+        std::string muse_pair;
+        if (opts.role != SERVER_ROLE_DOWNLOAD &&
+                inst.meta.preset.get_option(COMMON_ARG_PRESET_SM75_MUSE_PAIR, muse_pair)) {
+            set_child_env(child_env, "GGML_SM75_MUSE_PAIR", common_arg_utils::is_truthy(muse_pair) ? "1" : "0");
+        }
+        std::string muse_walk;
+        if (opts.role != SERVER_ROLE_DOWNLOAD &&
+                inst.meta.preset.get_option(COMMON_ARG_PRESET_SM75_MUSE_WALK, muse_walk)) {
+            set_child_env(child_env, "GGML_SM75_MUSE_WALK", common_arg_utils::is_truthy(muse_walk) ? "1" : "0");
+        }
         std::string muse_solo;
         if (opts.role != SERVER_ROLE_DOWNLOAD &&
                 inst.meta.preset.get_option(COMMON_ARG_PRESET_SM75_MUSE_SOLO, muse_solo)) {

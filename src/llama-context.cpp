@@ -1598,12 +1598,18 @@ void llama_context::output_embd_spans(const llama_ubatch & ubatch, ggml_tensor *
 }
 
 float * llama_context::get_embeddings_nextn() {
+    if (df7_ids_ready) {
+        return nullptr;
+    }
     output_reorder();
 
     return embd_nextn.data;
 }
 
 float * llama_context::get_embeddings_nextn_ith(int32_t i) {
+    if (df7_ids_ready) {
+        return nullptr;
+    }
     output_reorder();
 
     try {
@@ -2363,6 +2369,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     auto compute_lock = lock_compute();
     df7_rows.clear();
     df7_top_k = 0;
+    df7_pair = df7_walk = df7_ids_ready = false;
 
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
@@ -2633,6 +2640,75 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 
 // Each shard contributes k+1 entries. A duplicate in the winning prefix
 // (including its boundary) requires the full CPU partial_sort tie behavior.
+// Opt-in numerical comparison on the same forward pass. Do not benchmark
+// in this mode: it transfers the full baseline tensors as well.
+static bool df15_audit() {
+    static const bool enabled = [] {
+        const char * flag = std::getenv("LLAMA_MUSE_AUDIT");
+        return flag && std::strcmp(flag, "1") == 0;
+    }();
+    return enabled;
+}
+
+static bool df15_match_top_k(const float * logits, int64_t vocab, int k,
+                             const std::vector<llama_token_data> & candidates) {
+    // The collector already rejected ties within the prefix and at the cutoff.
+    for (int i = 0; i < 32; ++i) {
+        const auto * top = candidates.data() + i*k;
+        const float * row = logits + i*vocab;
+        for (int j = 0; j < k; ++j) {
+            if (top[j].id < 0 || top[j].id >= vocab || row[top[j].id] != top[j].logit ||
+                    (j && top[j-1].logit <= top[j].logit)) {
+                return false;
+            }
+        }
+        const float cutoff = top[k-1].logit;
+        if (std::count_if(row, row + vocab, [cutoff](float x) { return x >= cutoff; }) != k) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool df15_match_ids(const float * lattice, int blocks, const llama_token * ids) {
+    for (int b = 0; b < blocks; ++b) {
+        int pred = 0;
+        for (int i = 1; i < 16; ++i) {
+            const float * row = lattice + (b*16 + i)*6656;
+            const float * scores = row + 16 + pred*16;
+            pred = int(std::max_element(scores, scores + 16) - scores);
+            if (ids[b*15 + i-1] != (llama_token) row[pred]) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Only the DFlash2 draft consumer can request this representation. Keep the
+// CPU lattice for split/reordered batches and backends without the SM75 hook.
+static bool df7_try_walk(ggml_backend_t backend, const ggml_tensor * t, const llama_ubatch & ubatch,
+                         llama_token * dst) {
+    if ((ubatch.n_seqs_unq != 1 && ubatch.n_seqs_unq != 2) || ubatch.n_tokens != 16*ubatch.n_seqs_unq ||
+            !ubatch.data || ubatch.data->batch_idxs.size() != ubatch.n_tokens) {
+        return false;
+    }
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (ubatch.data->batch_idxs[i] != (int32_t) i || ubatch.n_seq_id[i] != 1 ||
+                ubatch.seq_id[i][0] != ubatch.seq_id[i - i%16][0]) {
+            return false;
+        }
+    }
+    const auto dev = ggml_backend_get_device(backend);
+    if (!dev || !t->buffer || ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer)) != dev) {
+        return false;
+    }
+    using walk_fn = bool (*)(ggml_backend_t, const ggml_tensor *, int32_t *);
+    const auto reg = ggml_backend_dev_backend_reg(dev);
+    const auto fn = reg ? (walk_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_df7_walk") : nullptr;
+    return fn && t->ne[1] == ubatch.n_tokens && fn(backend, t, dst);
+}
+
 static bool df7_collect(ggml_backend_t backend, ggml_tensor * tensor, int k, int rows, float * scratch,
                         llama_decode_io & io, std::vector<llama_token_data> & result,
                         const std::vector<llama_token> & suppress) {
@@ -2676,7 +2752,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     auto compute_lock = lock_compute();
     df7_rows.clear();
     const int top_k_request = df7_top_k;
+    const bool pair_request = df7_pair;
+    const bool walk_request = df7_walk;
     df7_top_k = 0;
+    df7_pair = df7_walk = df7_ids_ready = false;
 
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
@@ -2994,13 +3073,24 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
                 const bool compact = top_k_request > 0 && top_k_request <= 127 && !has_samplers &&
                     n_outputs_prev == 0 && n_outputs == n_outputs_all && n_outputs_all == n_tokens_all &&
-                    n_outputs <= 16 && ubatch.n_seqs_unq == 1 && t_logits->ne[0] == n_vocab && t_logits->ne[1] == n_outputs &&
+                    (pair_request ? (n_outputs == 32 && ubatch.n_seqs_unq == 2) :
+                                    (n_outputs <= 16 && ubatch.n_seqs_unq == 1)) &&
+                    t_logits->ne[0] == n_vocab && t_logits->ne[1] == n_outputs &&
                     std::is_sorted(balloc->get_out_ids().begin(), balloc->get_out_ids().end()) &&
                     df7_collect(backend_res, t_logits, top_k_request, n_outputs, logits_out, decode_io, df7_rows, vocab.get_suppress_tokens());
                 df7_width = compact ? top_k_request : 0;
-                if (!compact) {
+                if (!compact || (pair_request && df15_audit())) {
                     decode_io.logits_out += n_outputs*n_vocab*sizeof(float);
                     ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                    if (compact) {
+                        ggml_backend_synchronize(backend_res);
+                        const bool match = df15_match_top_k(logits_out, n_vocab, df7_width, df7_rows);
+                        LLAMA_LOG_INFO("DF15 audit pair rows=32 %s\n", match ? "PASS" : "FAIL");
+                        if (!match) {
+                            df7_width = 0;
+                            df7_rows.clear();
+                        }
+                    }
                 }
             }
         }
@@ -3089,8 +3179,24 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 float * embd_nextn_out = embd_nextn.data + offset*n_embd;
 
                 GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
-                decode_io.nextn_out += n_rows*n_embd*sizeof(float);
-                ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+                df7_ids_ready = walk_request && !masked && !has_embd_row && !has_state_row && n_tokens_prev == 0 &&
+                        n_rows == n_tokens_all && n_embd == 6656 && model.arch == LLM_ARCH_DFLASH &&
+                        llama_model_dflash_variant(&model) == LLAMA_DFLASH_VARIANT_DFLASH2 &&
+                        hparams.dflash_selector_top_k == 16 && hparams.dflash_block_size == 16 &&
+                        df7_try_walk(backend_h, t_h_nextn, ubatch, df7_ids);
+                if (df7_ids_ready) {
+                    decode_io.nextn_out += ubatch.n_seqs_unq*15*sizeof(llama_token);
+                }
+                if (!df7_ids_ready || df15_audit()) {
+                    decode_io.nextn_out += n_rows*n_embd*sizeof(float);
+                    ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+                    if (df7_ids_ready) {
+                        ggml_backend_synchronize(backend_h);
+                        df7_ids_ready = df15_match_ids(embd_nextn_out, ubatch.n_seqs_unq, df7_ids);
+                        LLAMA_LOG_INFO("DF15 audit walk blocks=%u %s\n", (unsigned) ubatch.n_seqs_unq,
+                                df7_ids_ready ? "PASS" : "FAIL");
+                    }
+                }
                 extract_all_idxs = extract_all_idxs || !masked;
             }
         }
@@ -5311,6 +5417,24 @@ bool llama_uses_kv_rows(const llama_context * ctx) {
 
 void llama_df7_set_top_k(llama_context * ctx, int k) {
     ctx->df7_top_k = k;
+    ctx->df7_pair = false;
+}
+
+void llama_df7_set_pair_top_k(llama_context * ctx, int k) {
+    ctx->df7_top_k = k;
+    ctx->df7_pair = true;
+}
+
+void llama_df7_request_walk(llama_context * ctx) {
+    ctx->df7_walk = true;
+}
+
+const llama_token * llama_df7_draft_ids(llama_context * ctx) {
+    if (!ctx->df7_ids_ready) {
+        return nullptr;
+    }
+    ctx->synchronize();
+    return ctx->df7_ids;
 }
 
 const llama_token_data * llama_df7_candidates(llama_context * ctx, int idx, size_t * count) {

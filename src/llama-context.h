@@ -105,6 +105,10 @@ struct llama_context {
 
     llama_decode_io decode_io;
     int df7_top_k = 0;
+    bool df7_pair = false;
+    bool df7_walk = false;
+    bool df7_ids_ready = false;
+    llama_token df7_ids[30] = {};
     int df7_width = 0;
     std::vector<llama_token_data> df7_rows;
 

@@ -5038,6 +5038,18 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
     ).set_env(COMMON_ARG_PRESET_SM75_MUSE_DRAFT).set_preset_only());
 
     args.push_back(common_arg(
+        {"sm75-muse-pair"}, "0|1",
+        "collect GPU top-k for two compatible Muse DF15 verification blocks",
+        [](common_params &, int) { /* preset only */ }
+    ).set_env(COMMON_ARG_PRESET_SM75_MUSE_PAIR).set_preset_only());
+
+    args.push_back(common_arg(
+        {"sm75-muse-walk"}, "0|1",
+        "walk greedy Muse DFlash2 selectors on SM75 and return token IDs",
+        [](common_params &, int) { /* preset only */ }
+    ).set_env(COMMON_ARG_PRESET_SM75_MUSE_WALK).set_preset_only());
+
+    args.push_back(common_arg(
         {"sm75-muse-solo"}, "0|1",
         "allow GPU top-k for an isolated DF15 verification in a two-slot worker",
         [](common_params &, int) { /* preset only */ }

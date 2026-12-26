@@ -33,13 +33,22 @@ int main() {
     }
     std::mt19937 rng(7331);
     int checks = 0;
-    for (int rows = 1; rows <= 16; ++rows) {
+    for (int rows = 1; rows <= 33; ++rows) {
         for (int width : {4097, 202048, 248320}) {
             auto ctx = ggml_init({1024*1024, nullptr, true});
             auto * src = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, rows);
             auto buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
             if (!buf) {
                 return 4;
+            }
+            if (rows > 32) {
+                std::vector<ggml_topk_pair> out(3*rows*2);
+                if (ggml_backend_meta_topk(backend, src, 2, out.data(), out.size()*sizeof(out[0]))) {
+                    return 7;
+                }
+                ggml_backend_buffer_free(buf);
+                ggml_free(ctx);
+                continue;
             }
             std::vector<float> logits(rows*width);
             for (int r = 0; r < rows; ++r) {

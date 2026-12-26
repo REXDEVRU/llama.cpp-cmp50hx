@@ -4371,6 +4371,10 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+static bool ggml_backend_cuda_df7_walk(ggml_backend_t backend, const ggml_tensor * src, int32_t * host) {
+    return ggml_cuda_df7_walk(*(ggml_backend_cuda_context *) backend->context, src, host);
+}
+
 static void ggml_backend_cuda_df7_topk(ggml_backend_t backend, const ggml_tensor * src, int k, int offset, void * host) {
     ggml_cuda_df7_topk(*(ggml_backend_cuda_context *) backend->context, src, k, offset, host);
 }
@@ -4450,6 +4454,9 @@ static int ggml_cuda_comm_reduce_prefix(void * opaque, ggml_tensor ** tensors, g
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_cuda_df7_walk") == 0) {
+        return (void *) ggml_backend_cuda_df7_walk;
+    }
     if (strcmp(name, "ggml_backend_cuda_df7_topk") == 0) {
         return (void *) ggml_backend_cuda_df7_topk;
     }

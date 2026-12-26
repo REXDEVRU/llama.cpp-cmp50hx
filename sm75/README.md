@@ -107,3 +107,26 @@ Only enable these opt-in presets on a tested Muse worker.
 * `sm75-muse-solo = 1` sets `GGML_SM75_MUSE_SOLO=1`. With `LLAMA_DF7_GPU_TOP_K=1` a two-slot worker can request compact logits for one complete, ordered DF15 verification. A mixed batch, replay or unsupported sampler keeps the ordinary path. The draft limit stays fixed.
 
 Run the preceding checkpoint test with `GGML_SM75_MUSE_KV=1` as well. Run the top-k test above. Compare a warm uncached request and a long one with fixed seed and template date, then test cached prefix reuse, logprobs, penalties and simultaneous requests on distinct slots. Verify identical acceptance and response digests on equivalent inputs. Use `LLAMA_MUSE_TIMING=1` for diagnostic checkpoint times and single-request DF15 counters. Only total_us measures elapsed checkpoint time. Host intervals can include queued GPU work. Use a short Nsight Systems capture to check the number of Q8_1 conversions and D2H payloads.
+
+## Two Muse DF15 slots on SM75
+
+Keep np=2 and draft ubatch=256. Both options are off by default.
+
+* `sm75-muse-pair = 1` sets `GGML_SM75_MUSE_PAIR=1`. With LLAMA_DF7_GPU_TOP_K=1 and two complete verification blocks the backend can return shard candidates for 32 ordered rows. Both independent samplers must allow the same width. An unsupported sampler, retry, partial block, mixed prompt, tie or suppressed candidate keeps full logits for both slots. Use `sm75-muse-solo` separately for a single active request.
+* `sm75-muse-walk = 1` sets `GGML_SM75_MUSE_WALK=1`. With greedy drafting and p_min=0 the CUDA backend walks each 16-position lattice, returning 15 token IDs per sequence. Target sampling stays on the CPU. Other draft modes, reordered rows and split batches use the full lattice.
+
+Run the guards on CPU. Run CUDA tests on three idle devices after building the fork.
+
+```bash
+b="$PWD/build-sm75/bin"
+c++ -std=c++17 -O2 sm75/test-df15-pair.cpp -o "$b/test-df15-pair"
+"$b/test-df15-pair"
+for t in test-df7-topk test-df15-walk; do
+    c++ -std=c++17 -O2 -Iggml/include sm75/$t.cpp -L"$b" -Wl,-rpath,"$b" -lggml -lggml-base -o "$b/$t"
+    "$b/$t"
+done
+```
+
+On an isolated worker, compare identical prompts, seeds and template dates with both flags off and on. Use distinct slots. Check per-request hashes, proposal and acceptance counts, then mix logprobs and ordinary sampling, reverse order, and reuse slot 1 alone. LLAMA_MUSE_TIMING=1 reports paired verification intervals and logical logits bytes. Require evidence of real overlap and compact rows before inferring any speedup. Timing runs with different batch schedules cannot establish numerical equivalence.
+
+For a short diagnostic run only, set `LLAMA_MUSE_AUDIT=1` in the isolated worker environment. This copies both representations from the same forward pass and checks the GPU walk against the original CPU lattice, and each compact pair against the full logits. Require both `DF15 audit walk blocks=2 PASS` and `DF15 audit pair rows=32 PASS` and no FAIL. A mismatch keeps the original host result. Unset the variable before measuring speed.

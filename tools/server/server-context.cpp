@@ -23,6 +23,7 @@
 #include "sampling.h"
 #include "speculative.h"
 #include "df7-policy.h"
+#include "df15-pair.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "base64.hpp"
@@ -1742,7 +1743,8 @@ private:
             slot.ctx_dft = ctx_dft;
             slot.df7_max = params_base.speculative.draft.n_max;
             const bool muse_pair = params_base.n_parallel == 2 && slot.df7_max == 15 &&
-                    (muse_flag("GGML_SM75_MUSE_SOLO") || muse_flag("LLAMA_MUSE_TIMING"));
+                    (muse_flag("GGML_SM75_MUSE_SOLO") || muse_flag("GGML_SM75_MUSE_PAIR") ||
+                     muse_flag("LLAMA_MUSE_TIMING"));
             slot.track_df7 = (params_base.n_parallel == 1 || muse_pair) && model_dft &&
                     llama_model_dflash_variant(model_dft) == LLAMA_DFLASH_VARIANT_DFLASH2 &&
                     !params_base.speculative.has_synth() &&
@@ -5194,12 +5196,13 @@ private:
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         static const bool solo = muse_flag("GGML_SM75_MUSE_SOLO");
+        static const bool pair = muse_flag("GGML_SM75_MUSE_PAIR");
         static const bool gpu_top_k = muse_flag("LLAMA_DF7_GPU_TOP_K");
         static const bool timing = muse_flag("LLAMA_MUSE_TIMING");
         // Compact logits belong to the entire decode, never to an individual
         // subset of rows. Recheck ownership after scheduling and on retries.
         server_slot * owner = slots.size() == 1 && slots[0].df7.start ? &slots[0] : nullptr;
-        if (slots.size() == 2 && (solo || timing)) {
+        if (slots.size() == 2 && (solo || pair || timing)) {
             const int rows = batch.view.size();
             for (auto & slot : slots) {
                 if (!slot.df7.start) {
@@ -5225,7 +5228,23 @@ private:
             const int k = common_sampler_df7_top_k(owner->smpl.get(), batch.view.size());
             llama_df7_set_top_k(ctx_tgt, k);
         }
-        const int64_t t_verify = phase ? ggml_time_us() : 0;
+        int pair_k = 0;
+        if (pair && gpu_top_k && !owner && has_output && slots.size() == 2 && spec &&
+                common_speculative_get_synth_probs(spec.get()).empty()) {
+            pair_k = df15_pair_top_k(slots, batch, off, [](server_slot & slot) {
+                if (!slot.df7.start || slot.state != SLOT_STATE_GENERATING || !slot.smpl ||
+                        !slot.can_speculate() || slot.spec_is_replay || !slot.spec_draft_q.empty()) {
+                    return 0;
+                }
+                return common_sampler_df7_top_k(slot.smpl.get(), 16);
+            });
+            if (pair_k) {
+                llama_df7_set_pair_top_k(ctx_tgt, pair_k);
+            }
+        }
+        const bool time_pair = timing && pair_k > 0;
+        const uint64_t before_bytes = time_pair ? llama_get_decode_io(ctx_tgt).logits_out : 0;
+        const int64_t t_verify = phase || time_pair ? ggml_time_us() : 0;
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
@@ -5236,6 +5255,9 @@ private:
 
         if (phase) {
             phase->verify += ggml_time_us() - t_verify;
+        } else if (time_pair && ret == 0) {
+            SRV_INF("DF15 pair k=%d verify_us=%" PRId64 " logits_bytes=%" PRIu64 "\n",
+                    pair_k, ggml_time_us() - t_verify, llama_get_decode_io(ctx_tgt).logits_out - before_bytes);
         }
 
         if (ret != 0) {

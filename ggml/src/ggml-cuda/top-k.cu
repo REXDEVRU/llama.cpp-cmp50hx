@@ -292,6 +292,60 @@ static void top_k_radix_cuda(
     }
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// One thread per (position, predecessor). First compute all transitions
+// independently, then follow just 15 shared-memory links per sequence.
+static __global__ void df7_walk(const float * lattice, int32_t * ids) {
+    __shared__ int winner[15*16];
+    const int t = threadIdx.x;
+    const float * block = lattice + blockIdx.x * (16*6656);
+    const float * scores = block + (1 + t/16)*6656 + 16 + (t%16)*16;
+    int best = 0;
+    float value = scores[0];
+    for (int i = 1; i < 16; ++i) {
+        // Ordered comparison without .ftz matches std::max_element on
+        // subnormals, equal scores (including signed zero) and NaNs.
+        int take;
+        asm("set.gt.s32.f32 %0, %1, %2;" : "=r"(take) : "f"(scores[i]), "f"(value));
+        if (take) {
+            value = scores[i];
+            best = i;
+        }
+    }
+    winner[t] = best;
+    __syncthreads();
+    if (t == 0) {
+        int pred = 0;
+        for (int i = 0; i < 15; ++i) {
+            pred = winner[i*16 + pred];
+            ids[blockIdx.x*15 + i] = (int32_t) block[(i + 1)*6656 + pred];
+        }
+    }
+}
+#endif
+
+bool ggml_cuda_df7_walk(ggml_backend_cuda_context & ctx, const ggml_tensor * src, int32_t * host) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(src);
+    GGML_UNUSED(host);
+    return false;
+#else
+    if (!host || !src || !src->data || src->type != GGML_TYPE_F32 || !ggml_is_matrix(src) ||
+            !ggml_is_contiguous(src) || src->ne[0] != 6656 || (src->ne[1] != 16 && src->ne[1] != 32) ||
+            ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_TURING) {
+        return false;
+    }
+    ggml_cuda_set_device(ctx.device);
+    const int blocks = src->ne[1]/16;
+    ggml_cuda_pool_alloc<int32_t> ids(ctx.pool(), blocks*15);
+    df7_walk<<<blocks, 15*16, 0, ctx.stream()>>>((const float *) src->data, ids.get());
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaMemcpyAsync(host, ids.get(), blocks*15*sizeof(int32_t), cudaMemcpyDeviceToHost, ctx.stream()));
+    return true;
+#endif
+}
+
 static __global__ void df7_gather_topk(const float * logits, const int * ids, ggml_topk_pair * dst,
                                          int width, int k, int offset) {
     const int row = blockIdx.x;
