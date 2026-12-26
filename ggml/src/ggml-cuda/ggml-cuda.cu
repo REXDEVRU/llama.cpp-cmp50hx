@@ -37,6 +37,7 @@
 #include "ggml-cuda/mm.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/norm.cuh"
+#include "ggml-cuda/sm75-muse.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
 #include "ggml-cuda/out-prod.cuh"
@@ -4382,7 +4383,7 @@ static void ggml_backend_cuda_df7_topk(ggml_backend_t backend, const ggml_tensor
 // Preserve the synchronous tensor_set contract, but queue all three copies before
 // waiting. No peer access, registration, persistent scratch or stream changes.
 static bool ggml_cuda_set_mirrored(ggml_tensor ** dsts, size_t count, const void * data, size_t size) {
-    if (count != 3 || (dsts[0]->ne[1] != 768 && dsts[0]->ne[1] != 512) ||
+    if (count != 3 || !ggml_cuda_muse_rows(dsts[0]->ne[1]) ||
             (dsts[0]->type == GGML_TYPE_F32 && dsts[0]->ne[0] != 6656)) {
         return false;
     }
@@ -4407,6 +4408,10 @@ static bool ggml_cuda_set_mirrored(ggml_tensor ** dsts, size_t count, const void
         ggml_cuda_set_device(devices[j]);
         CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
     }
+    if (dsts[0]->ne[1] == 640) {
+        static const bool logged = ggml_cuda_muse_note_640("upload");
+        (void) logged;
+    }
     return true;
 }
 
@@ -4426,7 +4431,7 @@ static int ggml_cuda_comm_reduce_prefix(void * opaque, ggml_tensor ** tensors, g
         if (ggml_cuda_info().devices[ctx->device].cc != GGML_CUDA_CC_TURING ||
                 !ctx->stream_context().concurrent_events.empty() || x->type != GGML_TYPE_F32 ||
                 !ggml_is_matrix(x) || !ggml_is_contiguous(x) || x->ne[0] != 6656 ||
-                (x->ne[1] != 768 && x->ne[1] != 512) || x->ne[1] != tensors[0]->ne[1] ||
+                !ggml_cuda_muse_rows(x->ne[1]) || x->ne[1] != tensors[0]->ne[1] ||
                 g->n_nodes <= 3 || !ggml_can_fuse(g, 0, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD })) {
             return 0;
         }
@@ -4448,7 +4453,14 @@ static int ggml_cuda_comm_reduce_prefix(void * opaque, ggml_tensor ** tensors, g
             return 0;
         }
     }
-    return ggml_backend_cuda_comm_allreduce_nccl(comm, tensors, next) ? 3 : 0;
+    if (!ggml_backend_cuda_comm_allreduce_nccl(comm, tensors, next)) {
+        return 0;
+    }
+    if (tensors[0]->ne[1] == 640) {
+        static const bool logged = ggml_cuda_muse_note_640("norm");
+        (void) logged;
+    }
+    return 3;
 }
 #endif
 

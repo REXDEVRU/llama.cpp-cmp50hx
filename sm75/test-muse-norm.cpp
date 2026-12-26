@@ -2,6 +2,7 @@
 #include "ggml-backend.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <vector>
@@ -37,8 +38,10 @@ int main() {
     }
     std::mt19937 rng(7331);
     constexpr int width = 6656;
-    for (int rows : {512, 768, 511, 16}) {
-        const bool eligible = rows == 512 || rows == 768;
+    const char * flag = std::getenv("GGML_SM75_MUSE_640");
+    const bool tiles = flag && std::strcmp(flag, "1") == 0;
+    for (int rows : {512, 768, 511, 16, 640, 639, 641}) {
+        const bool eligible = rows == 512 || rows == 768 || (tiles && rows == 640);
         ggml_context * ctx[3];
         ggml_tensor * x[3], * bias[3], * out[3], * weight[3];
         ggml_cgraph * graph[3];

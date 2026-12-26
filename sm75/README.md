@@ -130,3 +130,20 @@ done
 On an isolated worker, compare identical prompts, seeds and template dates with both flags off and on. Use distinct slots. Check per-request hashes, proposal and acceptance counts, then mix logprobs and ordinary sampling, reverse order, and reuse slot 1 alone. LLAMA_MUSE_TIMING=1 reports paired verification intervals and logical logits bytes. Require evidence of real overlap and compact rows before inferring any speedup. Timing runs with different batch schedules cannot establish numerical equivalence.
 
 For a short diagnostic run only, set `LLAMA_MUSE_AUDIT=1` in the isolated worker environment. This copies both representations from the same forward pass and checks the GPU walk against the original CPU lattice, and each compact pair against the full logits. Require both `DF15 audit walk blocks=2 PASS` and `DF15 audit pair rows=32 PASS` and no FAIL. A mismatch keeps the original host result. Unset the variable before measuring speed.
+
+## Interleave Muse decode and prefill
+
+The preset-only option `sm75-muse-sched = 1` sets `GGML_SM75_MUSE_SCHED=1` for one model worker. It is off by default. Use only with the two-slot split-KV Muse DF15 profile, continuous batching, batch 2048, target ubatch 768 and draft ubatch 256. The scheduler requires two independent text completions. It leaves prompt-only, decode-only, replay, shared prompts, media and LoRA on the existing path.
+
+Keep the decode rows first and admit prompt rows on every mixed step. The prompt budget is 640 rows below 32K tokens, 512 below 64K, 384 below 128K and 256 beyond that, using the larger of the two current token counts. Cap the base budget at 512 in the final 772 prompt rows. When slot 0 decodes, add up to 16 matching rows for the first equal split. Preserve checkpoint offsets 772 and 4 and user boundaries. No turns are reserved for decode alone. These limits are experimental and do not guarantee a wall-clock bound.
+
+```bash
+c++ -std=c++17 -O2 -Wall -Wextra -Werror sm75/test-df15-schedule.cpp -o build-sm75/bin/test-df15-schedule
+build-sm75/bin/test-df15-schedule
+```
+
+The independent preset `sm75-muse-640 = 1` sets `GGML_SM75_MUSE_640=1` for the worker. It extends the existing Q8 input sharing, output projection, mirrored upload and post-NCCL normalization paths to 640 rows. Each path still requires its own flag and constraints. The option applies to any eligible 640-row input in this worker, including prompt tails. It does not change batch boundaries. The projection uses 260 whole tiles on 56 SMs (260/280 occupancy by wave), preserving the original unsplit K order.
+
+Repeat the Q8 and normalization tests above with GGML_SM75_MUSE_640=0 and 1 while leaving all four paths enabled. Compare Q8 output bytes and require both normalization runs to pass, including the 639 and 641 fallbacks. With LLAMA_MUSE_TIMING=1 check for one-time "Muse 640 dispatch" lines for each path. Compare the scheduler with the extension off and on at identical admission steps before comparing with the unscheduled worker.
+
+On an isolated worker, compare the same pair with scheduling off and on. Enable LLAMA_MUSE_TIMING=1 for the diagnostic run. Check DF15 sched lines for prompt rows, generated counts, decode rows and prompt limits. Measure first-slot inter-token gaps during overlap, second-slot first-token latency, both decode rates, total elapsed time, acceptance and free VRAM. Check cache hits, cancellation, slot reuse, reversed order, mixed logprobs and checkpoints. Verify tokens and acceptance at identical batch boundaries. If boundaries change, compare against a replay with those same boundaries before attributing any output difference to scheduling. Do not enable by default without a real two-client run.

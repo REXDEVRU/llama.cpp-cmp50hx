@@ -47,7 +47,7 @@ static bool try_muse_q8_proj(const mmq_args & a, cudaStream_t stream) {
     }();
     if (!enabled || a.type_x != GGML_TYPE_Q8_0 || a.type_dst != GGML_TYPE_F32 || a.J_best != 128 ||
             a.nrows_x != 6656 || a.nrows_dst != 6656 || a.nchannels_y != 1 || a.nsamples_y != 1 ||
-            (a.ncols_dst != 768 && a.ncols_dst != 512) ||
+            !ggml_cuda_muse_rows(a.ncols_dst) ||
             (a.ncols_x != 2048 && a.ncols_x != 6144 && a.ncols_x != 6912) ||
             a.stride_row_x != a.ncols_x / QK8_0) {
         return false;
@@ -57,7 +57,7 @@ static bool try_muse_q8_proj(const mmq_args & a, cudaStream_t stream) {
             dev.nsm != 56) {
         return false;
     }
-    // 312 or 208 tiles on 56 SMs both cross the 90% threshold for unsplit K.
+    // 312, 260 and 208 tiles on 56 SMs each cross the 90% threshold for unsplit K.
     const auto config = ggml_cuda_mmq_get_config(GGML_TYPE_Q8_0, 128, false, dev.cc, GGML_PREC_Q8);
     const int bytes = mmq_get_nbytes_shared(config, dev.cc);
     if (bytes > dev.smpbo) {
@@ -66,6 +66,10 @@ static bool try_muse_q8_proj(const mmq_args & a, cudaStream_t stream) {
     CUDA_SET_SHARED_MEMORY_LIMIT(muse_q8_proj, bytes);
     muse_q8_proj<<<dim3(a.ntj, 6656/128), dim3(32, 8), bytes, stream>>>(
         a.x, a.y, (float *) a.dst, a.ncols_x / QK8_0, a.ncols_dst);
+    if (a.ncols_dst == 640) {
+        static const bool logged = ggml_cuda_muse_note_640("proj");
+        (void) logged;
+    }
     return true;
 }
 #endif

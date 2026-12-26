@@ -14,7 +14,7 @@ int main() {
         return 2;
     }
     std::mt19937 rng(7331);
-    for (int n : { 768, 512, 511, 16 }) {
+    for (int n : { 768, 512, 511, 16, 640, 639, 641 }) {
         for (int k : { 6656, 2048, 6912, 6144 }) {
             auto ctx = ggml_init({ 4 << 20, nullptr, true });
             auto graph = ggml_new_graph(ctx);

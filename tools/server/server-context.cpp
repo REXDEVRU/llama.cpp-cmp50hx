@@ -24,6 +24,7 @@
 #include "speculative.h"
 #include "df7-policy.h"
 #include "df15-pair.h"
+#include "df15-schedule.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "base64.hpp"
@@ -1744,7 +1745,7 @@ private:
             slot.df7_max = params_base.speculative.draft.n_max;
             const bool muse_pair = params_base.n_parallel == 2 && slot.df7_max == 15 &&
                     (muse_flag("GGML_SM75_MUSE_SOLO") || muse_flag("GGML_SM75_MUSE_PAIR") ||
-                     muse_flag("LLAMA_MUSE_TIMING"));
+                     muse_flag("GGML_SM75_MUSE_SCHED") || muse_flag("LLAMA_MUSE_TIMING"));
             slot.track_df7 = (params_base.n_parallel == 1 || muse_pair) && model_dft &&
                     llama_model_dflash_variant(model_dft) == LLAMA_DFLASH_VARIANT_DFLASH2 &&
                     !params_base.speculative.has_synth() &&
@@ -4394,6 +4395,20 @@ private:
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
 
+        // The entire decode block is already in the batch. Limit only the other slot's new text rows.
+        static const bool sched = muse_flag("GGML_SM75_MUSE_SCHED");
+        static const bool trace_sched = muse_flag("LLAMA_MUSE_TIMING");
+        const server_slot * gen = nullptr;
+        if (sched && slots.size() == 2 && generating.size() == 1 && batch.size() > 0 && batch.size() <= 16 &&
+                n_batch == 2048 && n_ubatch == 768 && ctx_dft && llama_n_ubatch(ctx_dft) == 256 &&
+                !params_base.kv_unified && llama_get_causal_attn(ctx_tgt)) {
+            const auto & g = *generating.front();
+            if (g.state == SLOT_STATE_GENERATING && g.task && g.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                    !g.spec_is_replay && df15_schedule::independent(g)) {
+                gen = &g;
+            }
+        }
+
         // next, batch any pending prompts without exceeding n_batch
         if (params_base.cont_batching || batch.size() == 0) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
@@ -4448,6 +4463,9 @@ private:
                 // this slot still has a prompt to be processed
                 if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) {
                     const auto & input_tokens = slot.task->tokens;
+
+                    const bool sliced = gen && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                            slot.can_split() && df15_schedule::independent(slot);
 
                     // used to determine the number of tokens added to the batch for the current slot
                     const auto n_tokens_prev = batch.size();
@@ -4888,7 +4906,10 @@ private:
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    const int32_t limit = sliced ? n_tokens_prev + df15_schedule::prompt_rows(
+                            slot.prompt.n_tokens(), gen->prompt.n_tokens(), slot.task->n_tokens() - slot.prompt.n_tokens(),
+                            gen->id, n_tokens_prev) : n_batch;
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < limit) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -4963,6 +4984,11 @@ private:
 
                     // the number of tokens added to the batch for the current slot
                     const auto n_tokens_cur = batch.size() - n_tokens_prev;
+                    if (sliced && trace_sched) {
+                        SLT_INF(slot, "DF15 sched gen=%d generated=%lld prompt=%d decode=%d limit=%d\n",
+                                gen->id, (long long) gen->stats.n_gen, (int) n_tokens_cur,
+                                (int) n_tokens_prev, (int) (limit - n_tokens_prev));
+                    }
 
                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
 
@@ -4999,6 +5025,15 @@ private:
 
                     const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
                     const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+
+                    if (sliced && do_checkpoint && near_prompt_end && !slot.prompt.checkpoints.empty()) {
+                        const auto & last = *slot.prompt.checkpoints.back();
+                        if (last.id_task == slot.task->id && df15_schedule::redundant(
+                                slot.task->n_tokens() - n_tokens_start, n_ubatch, is_user_start,
+                                slot.task->n_tokens() - last.n_tokens)) {
+                            do_checkpoint = false;
+                        }
+                    }
 
                     // nothing to checkpoint yet
                     // TODO: is this check needed?

@@ -5038,6 +5038,18 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
     ).set_env(COMMON_ARG_PRESET_SM75_MUSE_DRAFT).set_preset_only());
 
     args.push_back(common_arg(
+        {"sm75-muse-sched"}, "0|1",
+        "interleave prompt slices with generation in a two-slot Muse DF15 worker",
+        [](common_params &, int) { /* preset only */ }
+    ).set_env(COMMON_ARG_PRESET_SM75_MUSE_SCHED).set_preset_only());
+
+    args.push_back(common_arg(
+        {"sm75-muse-640"}, "0|1",
+        "allow enabled SM75 Muse prefill kernels on 640-row inputs",
+        [](common_params &, int) { /* preset only */ }
+    ).set_env(COMMON_ARG_PRESET_SM75_MUSE_640).set_preset_only());
+
+    args.push_back(common_arg(
         {"sm75-muse-pair"}, "0|1",
         "collect GPU top-k for two compatible Muse DF15 verification blocks",
         [](common_params &, int) { /* preset only */ }

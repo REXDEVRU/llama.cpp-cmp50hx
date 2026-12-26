@@ -2201,7 +2201,7 @@ static int ggml_cuda_try_muse_q8(ggml_backend_cuda_context * ctx, const ggml_cgr
         }
     }
     if (count < 2 || graph->n_nodes - i < count || (!draft && !enabled) || cc != GGML_CUDA_CC_TURING || !ggml_cuda_mul_mat_vec_q_group_supported(cc) ||
-            x->ne[0] != 6656 || (!draft && x->ne[1] != 768 && x->ne[1] != 512) ||
+            x->ne[0] != 6656 || (!draft && !ggml_cuda_muse_rows(x->ne[1])) ||
             !ggml_is_matrix(x) || !ggml_is_contiguous(x) || !ggml_cuda_should_use_mmq(GGML_TYPE_Q8_0, cc, x->ne[1], 0)) {
         return 0;
     }
@@ -2228,6 +2228,10 @@ static int ggml_cuda_try_muse_q8(ggml_backend_cuda_context * ctx, const ggml_cgr
         return 0;
     }
     ggml_cuda_muse_q8_group(*ctx, nodes, count);
+    if (x->ne[1] == 640) {
+        static const bool logged = ggml_cuda_muse_note_640("q8");
+        (void) logged;
+    }
     return count - 1;
 }
 
