@@ -1,6 +1,7 @@
 #include "server-context.h"
 #include <atomic>
 #include <thread>
+#include <future>
 #include "base64.hpp"
 #include "server-chat.h"
 #include "server-common.h"
@@ -188,6 +189,11 @@ struct server_media : common_batch::embd_source {
         dst.add_embd(*this, row, width, positions, seq_id, output);
     }
 };
+
+static bool muse_flag(const char * name) {
+    const char * flag = getenv(name);
+    return flag && flag[0] == '1' && !flag[1];
+}
 
 struct server_batch {
     common_batch view; // the rendered sub-batch [off, off + n_tokens), see render()
@@ -518,6 +524,7 @@ struct server_slot {
     // not in server_slot_stats to avoid copying to every task result
     std::vector<uint64_t> n_accepted_per_pos;
     bool track_df7 = false;
+    bool df7_shared = false;
     int df7_max = 7;
     df7_stats df7;
     llama_decode_io df7_tgt_start;
@@ -567,6 +574,7 @@ struct server_slot {
         stats = {};
         n_accepted_per_pos.clear();
         df7 = {};
+        df7_shared = false;
         if (track_df7) {
             df7.policy.configure(getenv("LLAMA_DF7_VERIFY"), df7_max);
         }
@@ -915,7 +923,7 @@ struct server_slot {
                 "  graph reallocs = %10d    / %5d        (same size) / (changed size)\n",
                 llama_perf_context(ctx_tgt).n_reallocs_same, llama_perf_context(ctx_tgt).n_reallocs_diff);
 
-        if (df7.rounds) {
+        if (df7.rounds && !df7_shared) {
             const auto target = llama_get_decode_io(ctx_tgt);
             const auto draft  = llama_get_decode_io(ctx_dft);
             const double bytes = 1.0/df7.rounds;
@@ -1733,7 +1741,9 @@ private:
             slot.ctx_tgt = ctx_tgt;
             slot.ctx_dft = ctx_dft;
             slot.df7_max = params_base.speculative.draft.n_max;
-            slot.track_df7 = params_base.n_parallel == 1 && model_dft &&
+            const bool muse_pair = params_base.n_parallel == 2 && slot.df7_max == 15 &&
+                    (muse_flag("GGML_SM75_MUSE_SOLO") || muse_flag("LLAMA_MUSE_TIMING"));
+            slot.track_df7 = (params_base.n_parallel == 1 || muse_pair) && model_dft &&
                     llama_model_dflash_variant(model_dft) == LLAMA_DFLASH_VARIANT_DFLASH2 &&
                     !params_base.speculative.has_synth() &&
                     std::all_of(params_base.speculative.types.begin(), params_base.speculative.types.end(),
@@ -3085,8 +3095,40 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
+        static const bool timing = muse_flag("LLAMA_MUSE_TIMING");
+        const int64_t begin = timing ? ggml_time_us() : 0;
+        static const bool parallel_kv = muse_flag("GGML_SM75_MUSE_KV");
+        const bool overlap = parallel_kv && pos_max >= 512 && ctx_dft && ctx_dft != ctx_tgt &&
+                model_dft && llama_model_dflash_variant(model_dft) == LLAMA_DFLASH_VARIANT_DFLASH2 &&
+                llama_model_n_embd(model_tgt) == 6656 && llama_model_n_embd(model_dft) == 6656;
+        // No new decode can start until both snapshots are complete. Drain
+        // both schedulers here, then export disjoint cache and vector pairs.
+        std::future<int64_t> draft_export;
+        if (overlap) {
+            llama_synchronize(ctx_tgt);
+            llama_synchronize(ctx_dft);
+            draft_export = std::async(std::launch::async | std::launch::deferred,
+                    [&cur, draft = ctx_dft, id = slot.id]() {
+                const int64_t start = timing ? ggml_time_us() : 0;
+                cur.update_dft(draft, id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                return timing ? ggml_time_us() - start : int64_t(0);
+            });
+        }
+        const int64_t ready = timing ? ggml_time_us() : 0;
         cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-        cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        const int64_t middle = timing ? ggml_time_us() : 0;
+        int64_t draft_us = 0;
+        if (overlap) {
+            draft_us = draft_export.get();
+        } else {
+            cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            draft_us = timing ? ggml_time_us() - middle : 0;
+        }
+        if (timing) {
+            SLT_INF(slot, "KV checkpoint pos=%d setup_us=%" PRId64 " target_us=%" PRId64
+                    " draft_us=%" PRId64 " total_us=%" PRId64 "\n",
+                    pos_max, ready - begin, middle - ready, draft_us, ggml_time_us() - begin);
+        }
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
 
@@ -4219,7 +4261,7 @@ private:
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
                 int n_draft_max = slot.get_n_draft_max();
-                if (slot.track_df7) {
+                if (slot.track_df7 && slots.size() == 1) {
                     n_draft_max = std::min(n_draft_max, slot.df7.policy.limit);
                 }
 
@@ -5151,14 +5193,36 @@ private:
 
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
-        df7_stats * phase = slots.size() == 1 && slots[0].df7.start ? &slots[0].df7 : nullptr;
-        static const bool gpu_top_k = [] {
-            const char * flag = getenv("LLAMA_DF7_GPU_TOP_K");
-            return flag && flag[0] == '1' && !flag[1];
-        }();
-        if (phase && gpu_top_k && has_output && !slots[0].spec_is_replay &&
-                slots[0].spec_draft_q.empty() && common_speculative_get_synth_probs(spec.get()).empty()) {
-            const int k = common_sampler_df7_top_k(slots[0].smpl.get(), batch.view.size());
+        static const bool solo = muse_flag("GGML_SM75_MUSE_SOLO");
+        static const bool gpu_top_k = muse_flag("LLAMA_DF7_GPU_TOP_K");
+        static const bool timing = muse_flag("LLAMA_MUSE_TIMING");
+        // Compact logits belong to the entire decode, never to an individual
+        // subset of rows. Recheck ownership after scheduling and on retries.
+        server_slot * owner = slots.size() == 1 && slots[0].df7.start ? &slots[0] : nullptr;
+        if (slots.size() == 2 && (solo || timing)) {
+            const int rows = batch.view.size();
+            for (auto & slot : slots) {
+                if (!slot.df7.start) {
+                    continue;
+                }
+                bool complete = off == 0 && rows == batch.size() && rows >= 2 && rows <= 16 &&
+                        slot.state == SLOT_STATE_GENERATING && slot.smpl && slot.can_speculate() &&
+                        slot.spec_i_batch.size() == size_t(rows) && slot.spec_draft.size() + 1 == size_t(rows);
+                for (int j = 0; complete && j < rows; ++j) {
+                    complete = slot.spec_i_batch[j] == j && batch.tokens[j].id_slot == slot.id &&
+                            batch.view.tokens[j].seq_id == slot.id && batch.view.tokens[j].output;
+                }
+                if (complete) {
+                    owner = &slot;
+                } else {
+                    slot.df7_shared = true; // context I/O counters cannot be attributed per slot
+                }
+            }
+        }
+        df7_stats * phase = owner ? &owner->df7 : nullptr;
+        if (owner && (slots.size() == 1 || solo) && gpu_top_k && has_output && !owner->spec_is_replay &&
+                owner->spec_draft_q.empty() && common_speculative_get_synth_probs(spec.get()).empty()) {
+            const int k = common_sampler_df7_top_k(owner->smpl.get(), batch.view.size());
             llama_df7_set_top_k(ctx_tgt, k);
         }
         const int64_t t_verify = phase ? ggml_time_us() : 0;
@@ -5244,12 +5308,14 @@ private:
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
             bool ok = true;
-            const int64_t t_inject = phase ? ggml_time_us() : 0;
+            const int64_t t_inject = phase || timing ? ggml_time_us() : 0;
             queue_tasks.yield_to_queue([&]() {
                 ok = common_speculative_process(spec.get(), batch.view);
             });
             if (phase) {
                 phase->inject += ggml_time_us() - t_inject;
+            } else if (timing) {
+                SRV_INF("draft input rows=%d host_us=%" PRId64 "\n", (int) batch.view.size(), ggml_time_us() - t_inject);
             }
 
             if (!ok) {

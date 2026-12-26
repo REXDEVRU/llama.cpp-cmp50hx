@@ -97,3 +97,13 @@ GGML_SM75_NCCL_LOCAL=1 NCCL_SHM_LOCALITY=1 GGML_SM75_MUSE_NORM=1 GGML_SM75_MUSE_
 ```
 
 For the server check, compare the tokens, full response digest and DFlash acceptance with the same uncached prompt. Check the BF16-input RMS kernels, the union of large upload intervals, and the number and duration of checkpoint transfers with Nsight Systems. Compare boundaries with and without checkpoints separately. Disable either option with 0 and reload the preset.
+
+## Muse draft injection, KV checkpoints and isolated DF15 verification
+
+Only enable these opt-in presets on a tested Muse worker.
+
+* `sm75-muse-kv = 1` sets `GGML_SM75_MUSE_KV=1`. After both schedulers drain, export the two distinct caches concurrently for later checkpoints. Join before saving speculative state. The Q8_0 upload path reuses up to 1088 KiB of host scratch per reader.
+* `sm75-muse-draft = 1` sets `GGML_SM75_MUSE_DRAFT=1`. Share the Q8_1 conversion across adjacent Q8_0 draft K/V projections with a common 6656 by 256 input and 1024 output channels. Leave smaller tails on the regular path.
+* `sm75-muse-solo = 1` sets `GGML_SM75_MUSE_SOLO=1`. With `LLAMA_DF7_GPU_TOP_K=1` a two-slot worker can request compact logits for one complete, ordered DF15 verification. A mixed batch, replay or unsupported sampler keeps the ordinary path. The draft limit stays fixed.
+
+Run the preceding checkpoint test with `GGML_SM75_MUSE_KV=1` as well. Run the top-k test above. Compare a warm uncached request and a long one with fixed seed and template date, then test cached prefix reuse, logprobs, penalties and simultaneous requests on distinct slots. Verify identical acceptance and response digests on equivalent inputs. Use `LLAMA_MUSE_TIMING=1` for diagnostic checkpoint times and single-request DF15 counters. Only total_us measures elapsed checkpoint time. Host intervals can include queued GPU work. Use a short Nsight Systems capture to check the number of Q8_1 conversions and D2H payloads.

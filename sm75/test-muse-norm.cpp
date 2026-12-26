@@ -122,7 +122,7 @@ int main() {
         printf("PASS rows=%d eligible=%d\n", rows, eligible);
     }
     // Check pitched KV export, including an offset, untouched halves, and fallback limits.
-    for (int rows : {127, 128, 1835, 8192, 8193}) {
+    for (int rows : {127, 128, 1835, 8192, 8193, 512, 146}) {
         auto ctx = ggml_init({4 << 20, nullptr, true});
         auto kv = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 128, rows + 1);
         auto buf = ggml_backend_alloc_ctx_tensors(ctx, gpu[0]);

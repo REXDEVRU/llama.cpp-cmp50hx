@@ -1289,8 +1289,17 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
     if (compact && tensor->type == GGML_TYPE_Q8_0 && size == row && stride_tensor == row &&
             stride_data == 2*row && n_copies >= 128 && n_copies <= 8192 &&
             ggml_cuda_info().devices[ctx->device].cc == GGML_CUDA_CC_TURING) {
-        std::vector<uint8_t> shard(n_copies * row);
-        CUDA_CHECK(cudaMemcpyAsync(shard.data(), (const char *) tensor->data + offset, shard.size(),
+        // The stream is drained before returning. Reuse up to 1088 KiB per
+        // checkpoint reader instead of clearing a fresh vector for every shard.
+        static const bool reuse = ggml_cuda_env_flag("GGML_SM75_MUSE_KV");
+        static thread_local std::vector<uint8_t> scratch;
+        std::vector<uint8_t> local;
+        auto & shard = reuse ? scratch : local;
+        const size_t bytes = n_copies * row;
+        if (shard.size() < bytes) {
+            shard.resize(bytes);
+        }
+        CUDA_CHECK(cudaMemcpyAsync(shard.data(), (const char *) tensor->data + offset, bytes,
                                    cudaMemcpyDeviceToHost, cudaStreamPerThread));
         CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
         for (size_t i = 0; i < n_copies; ++i) {

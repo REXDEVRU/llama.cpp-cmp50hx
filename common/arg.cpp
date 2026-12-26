@@ -5026,6 +5026,24 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
     ).set_env(COMMON_ARG_PRESET_LOAD_ON_STARTUP).set_preset_only());
 
     args.push_back(common_arg(
+        {"sm75-muse-kv"}, "0|1",
+        "overlap Muse target and draft KV exports and reuse host scratch",
+        [](common_params &, int) { /* preset only */ }
+    ).set_env(COMMON_ARG_PRESET_SM75_MUSE_KV).set_preset_only());
+
+    args.push_back(common_arg(
+        {"sm75-muse-draft"}, "0|1",
+        "share Q8_1 inputs between SM75 Muse draft KV projections",
+        [](common_params &, int) { /* preset only */ }
+    ).set_env(COMMON_ARG_PRESET_SM75_MUSE_DRAFT).set_preset_only());
+
+    args.push_back(common_arg(
+        {"sm75-muse-solo"}, "0|1",
+        "allow GPU top-k for an isolated DF15 verification in a two-slot worker",
+        [](common_params &, int) { /* preset only */ }
+    ).set_env(COMMON_ARG_PRESET_SM75_MUSE_SOLO).set_preset_only());
+
+    args.push_back(common_arg(
         {"sm75-muse-norm"}, "0|1",
         "fuse SM75 BF16 NCCL output with Muse RMS normalization and residual",
         [](common_params &, int) { /* preset only */ }

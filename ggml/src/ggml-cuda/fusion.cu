@@ -2175,25 +2175,39 @@ static int ggml_cuda_try_fuse_mul_mat_vec_q_group(ggml_backend_cuda_context * cu
 // Muse TP3 has two query-sized projections and two KV projections per active rank.
 // Keep the original Stream-K partition for each weight. Only the Q8_1 input is shared.
 static int ggml_cuda_try_muse_q8(ggml_backend_cuda_context * ctx, const ggml_cgraph * graph, int i) {
-    constexpr int count = 4;
+    static const bool draft_enabled = [] {
+        const char * value = getenv("GGML_SM75_MUSE_DRAFT");
+        return value && strcmp(value, "1") == 0;
+    }();
     static const bool enabled = [] {
         const char * value = getenv("GGML_SM75_MUSE_Q8");
         return value && strcmp(value, "1") == 0;
     }();
-    if (!enabled || graph->n_nodes - i < count || !ctx->stream_context().concurrent_events.empty()) {
+    if ((!enabled && !draft_enabled) || graph->n_nodes - i < 2 || !ctx->stream_context().concurrent_events.empty()) {
         return 0;
     }
     const int cc = ggml_cuda_info().devices[ctx->device].cc;
     ggml_tensor * const * nodes = graph->nodes + i;
     const ggml_tensor * x = nodes[0]->src[1];
-    if (cc != GGML_CUDA_CC_TURING || !ggml_cuda_mul_mat_vec_q_group_supported(cc) ||
-            x->ne[0] != 6656 || (x->ne[1] != 768 && x->ne[1] != 512) ||
+    // The CUDA graph reorder already places independent K/V projections
+    // together. A tail group may be shorter than the five complete pairs.
+    const bool draft = draft_enabled && x->ne[1] == 256 && nodes[0]->ne[0] == 1024;
+    int count = 4;
+    if (draft) {
+        count = 1;
+        while (count < 10 && count < graph->n_nodes - i &&
+                nodes[count]->op == GGML_OP_MUL_MAT && nodes[count]->src[1] == x && nodes[count]->ne[0] == 1024) {
+            ++count;
+        }
+    }
+    if (count < 2 || graph->n_nodes - i < count || (!draft && !enabled) || cc != GGML_CUDA_CC_TURING || !ggml_cuda_mul_mat_vec_q_group_supported(cc) ||
+            x->ne[0] != 6656 || (!draft && x->ne[1] != 768 && x->ne[1] != 512) ||
             !ggml_is_matrix(x) || !ggml_is_contiguous(x) || !ggml_cuda_should_use_mmq(GGML_TYPE_Q8_0, cc, x->ne[1], 0)) {
         return 0;
     }
 
     int wide = 0;
-    int outputs[count];
+    int outputs[10];
     for (int j = 0; j < count; ++j) {
         const ggml_tensor * dst = nodes[j];
         if (dst->src[1] != x || !(dst->flags & GGML_TENSOR_FLAG_COMPUTE) ||
@@ -2203,14 +2217,14 @@ static int ggml_cuda_try_muse_q8(ggml_backend_cuda_context * ctx, const ggml_cgr
         }
         const ggml_tensor * w = dst->src[0];
         if (w->type != GGML_TYPE_Q8_0 || w->ne[0] != x->ne[0] || w->ne[1] != dst->ne[0] ||
-                (w->ne[1] != 2048 && w->ne[1] != 128) || !ggml_is_contiguous(w) ||
+                (!draft && w->ne[1] != 2048 && w->ne[1] != 128) || !ggml_is_contiguous(w) ||
                 ggml_cuda_should_use_mmq_few(w, x, nullptr, dst, cc)) {
             return 0;
         }
         wide += w->ne[1] == 2048;
         outputs[j] = i + j;
     }
-    if (wide != 2 || !ggml_cuda_check_fusion_memory_ranges(graph, i, count, outputs, count, nullptr, true)) {
+    if ((!draft && wide != 2) || !ggml_cuda_check_fusion_memory_ranges(graph, i, count, outputs, count, nullptr, true)) {
         return 0;
     }
     ggml_cuda_muse_q8_group(*ctx, nodes, count);
