@@ -2095,6 +2095,11 @@ struct ggml_backend_meta_context {
     // subgraphs, or zero without submitting work when the pattern is unsupported.
     using reduce_prefix_fn = int (*)(void *, ggml_tensor **, ggml_cgraph **);
     reduce_prefix_fn reduce_prefix = nullptr;
+    // False means no submission. Once submitted the callback owns the current
+    // subgraph and collective, including propagation of graph submission errors.
+    using overlap_fn = bool (*)(void *, ggml_cgraph **, ggml_cgraph **, int, ggml_status *);
+    overlap_fn overlap = nullptr;
+    overlap_fn ffn_overlap = nullptr;
 
     ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) {
         const size_t n_devs = ggml_backend_meta_dev_n_devs(meta_dev);
@@ -2129,6 +2134,14 @@ struct ggml_backend_meta_context {
             if (n_devs == 3) {
                 reduce_prefix = (reduce_prefix_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
                     ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_reduce_prefix");
+                if (reduce_prefix) {
+                    overlap = (overlap_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
+                        ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_muse_overlap");
+                    if (overlap) {
+                        ffn_overlap = (overlap_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
+                            ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_muse_ffn_overlap");
+                    }
+                }
             }
         }
     }
@@ -2843,6 +2856,27 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
 
     int skip = 0;
     for (size_t i = 0; i < backend_ctx->n_subgraphs; i++) {
+        if (backend_ctx->overlap && backend_ctx->comm_ctx && i + 1 < backend_ctx->n_subgraphs) {
+            ggml_cgraph * current[3];
+            ggml_cgraph * next[3];
+            for (int j = 0; j < 3; ++j) {
+                auto & graphs = backend_ctx->backend_configs[j].cgraphs;
+                current[j] = graphs[i].cgraph_main;
+                next[j] = graphs[i + 1].cgraph_main;
+            }
+            ggml_status status = GGML_STATUS_SUCCESS;
+            // The longer prefix ends just before down. Keep the entire down
+            // projection and its three-contributor reduction on the usual path.
+            const bool ffn = backend_ctx->ffn_overlap && next[0]->n_nodes == 9 &&
+                    backend_ctx->ffn_overlap(backend_ctx->comm_ctx, current, next, skip, &status);
+            if (ffn || backend_ctx->overlap(backend_ctx->comm_ctx, current, next, skip, &status)) {
+                if (status != GGML_STATUS_SUCCESS) {
+                    return status;
+                }
+                skip = ffn ? 8 : 3; // through SwiGLU or through the attention residual
+                continue;
+            }
+        }
         for (size_t j = 0; j < n_backends; j++) {
             auto & bcj = backend_ctx->backend_configs[j];
             ggml_cgraph * graph = bcj.cgraphs[i].cgraph_main;

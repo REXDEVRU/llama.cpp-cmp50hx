@@ -2172,6 +2172,71 @@ static int ggml_cuda_try_fuse_mul_mat_vec_q_group(ggml_backend_cuda_context * cu
     return n - 1;
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Require the exact full-size baseline fusions, not just compatible shapes.
+// No extra reads of the normalized FFN activation may survive this rewrite.
+bool ggml_cuda_muse_can_start_ffn(const ggml_cgraph * graph, int hidden) {
+    if (graph->n_nodes != 9) {
+        return false;
+    }
+    auto * const * n = graph->nodes;
+    if (n[3]->op != GGML_OP_RMS_NORM || n[4]->op != GGML_OP_MUL || n[5]->op != GGML_OP_MUL_MAT ||
+            n[6]->op != GGML_OP_MUL_MAT || n[7]->op != GGML_OP_GLU || n[8]->op != GGML_OP_MUL_MAT ||
+            n[3]->src[0] != n[2] || n[4]->src[0] != n[3] || n[5]->src[1] != n[4] || n[6]->src[1] != n[4] ||
+            n[7]->src[0] != n[5] || n[7]->src[1] != n[6] || n[8]->src[1] != n[7] ||
+            ggml_get_glu_op(n[7]) != GGML_GLU_OP_SWIGLU || !ggml_node_has_n_uses(graph, 4, 2) ||
+            !ggml_node_has_n_uses(graph, 7, 1)) {
+        return false;
+    }
+    for (int i = 3; i <= 8; ++i) {
+        const auto * t = n[i];
+        if (!(t->flags & GGML_TENSOR_FLAG_COMPUTE) || !t->data || !t->buffer || (uintptr_t) t->data % 16 ||
+                t->type != GGML_TYPE_F32 || !ggml_is_matrix(t) || !ggml_is_contiguous(t) ||
+                t->ne[0] != (i >= 5 && i <= 7 ? hidden : 6656) || t->ne[1] != n[2]->ne[1]) {
+            return false;
+        }
+    }
+    // A sliced copy cannot own a full-size conversion scratch. Do not
+    // overwrite any unconsumed residual rows through an offset alias.
+    const auto * residual = n[2]->src[1];
+    // graph_optimize reserves MMVQ scratch even on long prefill batches.
+    // Only the standard, reciprocal 8-row link is safe to ignore. None of
+    // the J128 slices can use it, and both matmuls use MMQ instead.
+    if (n[4]->extra) {
+        const auto * scratch = static_cast<const ggml_tensor *>(n[4]->extra);
+        constexpr size_t capacity = MMVQ_MAX_BATCH_SIZE * GGML_PAD(6656, MATRIX_ROW_PADDING) / QK8_1 * sizeof(block_q8_1);
+        static_assert(MMVQ_MAX_BATCH_SIZE < 128, "MMVQ scratch must not cover an FFN slice");
+        if (scratch->op != GGML_OP_NONE || scratch->type != GGML_TYPE_I8 || scratch->extra != n[4] ||
+                !ggml_is_vector(scratch) || !ggml_is_contiguous(scratch) || ggml_nbytes(scratch) != capacity) {
+            return false;
+        }
+    }
+    if (!residual || !ggml_are_same_shape(n[0], n[2]) ||
+            (n[2]->data != residual->data && ggml_cuda_tensors_overlap(n[2], residual))) {
+        return false;
+    }
+    const auto * scale = n[4]->src[1];
+    if (!scale || !scale->data || !scale->buffer || (uintptr_t) scale->data % 16 || scale->type != GGML_TYPE_F32 ||
+            !ggml_is_vector(scale) || scale->ne[0] != 6656 || !ggml_is_contiguous(scale)) {
+        return false;
+    }
+    for (int i : { 5, 6, 8 }) {
+        const auto * w = n[i]->src[0];
+        if (!w || !w->data || !w->buffer || (uintptr_t) w->data % 16 || w->type != GGML_TYPE_Q8_0 ||
+                !ggml_is_matrix(w) || !ggml_is_contiguous(w) || w->ne[0] != n[i]->src[1]->ne[0] ||
+                w->ne[1] != n[i]->ne[0] || ggml_get_src_scale(n[i], 0)) {
+            return false;
+        }
+    }
+    return !ggml_cuda_tensors_overlap(n[2], n[4]) && !ggml_cuda_tensors_overlap(n[2], n[7]) &&
+            !ggml_cuda_tensors_overlap(n[4], n[7]) &&
+            ggml_cuda_can_fuse(graph, 3, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {}) &&
+            ggml_cuda_can_fuse(graph, 5, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, {}) &&
+            ggml_cuda_should_fuse_mul_mat_q(n[6], n[5], n[7]) &&
+            ggml_cuda_muse_can_slice(n[6], ggml_cuda_get_device());
+}
+#endif
+
 // Muse TP3 has two query-sized projections and two KV projections per active rank.
 // Keep the original Stream-K partition for each weight. Only the Q8_1 input is shared.
 static int ggml_cuda_try_muse_q8(ggml_backend_cuda_context * ctx, const ggml_cgraph * graph, int i) {

@@ -81,6 +81,62 @@ done
 
 The two hashes must match. Also check a TP3 trace for fewer `quantize_mmq_q8_1` launches, `muse_q8_proj` grids of 6x52 and 4x52 and unchanged collective counts. Compare time to the last NCCL entry across ranks separately from collective completion. For DF15 replay the same uncached long request, checking response hash, token counts, acceptance and peak memory before enabling either option. Disable either option with 0 and reload the worker.
 
+## Experimental TP3 prefill overlap for Muse
+
+With both projection and post-reduction normalization enabled, the worker preset
+`sm75-muse-overlap = 1` sets `GGML_SM75_MUSE_OVERLAP=1`. Default off.
+Only a single-use `attn_o_proj` with two active Q8_0 [2048,6656] weights
+and a zero contributor is eligible. Rows must be 512 or 768, or 640 with
+the 640 preset. The existing SM75 projection processes 128 rows then the
+rest. A separate stream per device reduces the first BF16 slice while the
+remaining projection runs. Both grouped collectives rejoin before the
+original post-norm. Three-contributor FFN and decode keep their original path.
+
+Build test-muse-norm as below. On three idle GPUs run this additional check.
+
+```bash
+GGML_SM75_NCCL_LOCAL=1 NCCL_SHM_LOCALITY=1 GGML_SM75_MUSE_NORM=1 GGML_SM75_MUSE_UPLOAD=1 \
+GGML_SM75_MUSE_PROJ=1 GGML_SM75_MUSE_640=1 GGML_SM75_MUSE_OVERLAP=1 LLAMA_MUSE_TIMING=1 \
+"$b/test-muse-norm"
+```
+
+Check raw projection and post-norm bytes with the inactive rank rotating,
+both prefix lengths and changed inputs. Require rejection of unsupported
+shapes and three live contributors. For an application comparison use
+the same two uncached long prompts, scheduler, TP split and NCCL settings,
+with only the overlap preset toggled. Require dispatch logs on both 768
+and 640, matching response hashes and acceptance per slot. Check the actual
+intersection of the first NCCL kernel and the tail projection on each active
+GPU, total pair time, second prefill rate, first stream pauses and peak VRAM.
+A dispatch log alone does not establish a speedup.
+
+### Start FFN during attention communication
+
+With the previous overlap enabled, add the worker-only preset
+`sm75-muse-ffn-overlap = 1` (`GGML_SM75_MUSE_FFN_OVERLAP=1`, default off).
+After the first 128 attention rows are reduced, start attention post-norm,
+FFN pre-norm and fused Q8_0 gate/up/SwiGLU for those rows on the compute
+stream. The rest of attention is reduced concurrently. Only the exact
+nine-node suffix with two 6912-wide and one 6144-wide FFN shards qualifies.
+Keep down and its three-input BF16 AllReduce full-sized. A miss before
+submission falls back to attention-only overlap or the normal graph.
+Each device uses 3.375 MiB of temporary head storage from the stream pool.
+The specialized FFN kernel is limited to the validated slices.
+
+Build the same test as below. On three idle GPUs run the attention test
+above and repeat with `GGML_SM75_MUSE_FFN_OVERLAP=1`. Require byte equality
+of SwiGLU, down and the full BF16 sum for 512/640/768 rows, including
+alternating zero attention contributors. With Nsight check the 1x96 and
+1x108 head grids against the second attention AllReduce and confirm just
+one full FFN collective. The test attaches the normal eight-row MMVQ scratch
+to the FFN scale node and rejects a broken back-link. Only the local slice
+copy discards the link. Verify the original graph retains it on reuse.
+Compare two unprofiled pairs with attention overlap
+enabled in both. Require `Muse TP3 overlap rows=640 head=128 ffn=1` and the
+corresponding 768 dispatch, identical hashes and acceptance per slot. Check
+first stream stalls, second prefill speed, pair duration and sampled free VRAM.
+Use 0 for this preset to keep attention overlap alone.
+
 ## Muse SM75 post-AllReduce normalization and prefill copies
 
 The following two presets are independent and disabled by default. Scope them to the Muse worker. Leave NCCL reduction precision, rank order, placement and the existing Q8 presets unchanged.
@@ -92,7 +148,7 @@ With three idle cards and a shared SM75 build, compare each output byte with the
 
 ```bash
 b="$PWD/build-sm75/bin"
-g++ -std=c++17 -O2 -Iggml/include sm75/test-muse-norm.cpp -L"$b" -lggml -lggml-base -Wl,-rpath,"$b" -o "$b/test-muse-norm"
+g++ -std=c++17 -O2 -Iggml/include -Iggml/src sm75/test-muse-norm.cpp -L"$b" -lggml -lggml-base -Wl,-rpath,"$b" -o "$b/test-muse-norm"
 GGML_SM75_NCCL_LOCAL=1 NCCL_SHM_LOCALITY=1 GGML_SM75_MUSE_NORM=1 GGML_SM75_MUSE_UPLOAD=1 "$b/test-muse-norm"
 ```
 

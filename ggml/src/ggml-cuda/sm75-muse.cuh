@@ -28,3 +28,12 @@ inline bool ggml_cuda_muse_note_640(const char * path) {
 
 // Called only for consecutive dense Q8_0 projections validated by fusion.cu.
 void ggml_cuda_muse_q8_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, int count);
+
+// Only for the TP3 Muse attention producer, after validation on all ranks.
+bool ggml_cuda_muse_can_slice(const ggml_tensor * dst, int device);
+void ggml_cuda_muse_proj_slice(ggml_backend_cuda_context & ctx, ggml_tensor * dst, int first, int rows);
+
+// The current device must match the rank. Leaves the final down projection intact.
+bool ggml_cuda_muse_can_start_ffn(const ggml_cgraph * graph, int hidden);
+void ggml_cuda_muse_ffn_slice(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes,
+                              ggml_tensor * activation, ggml_tensor * out);

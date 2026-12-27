@@ -1593,6 +1593,33 @@ struct ggml_backend_cuda_comm_context {
 
 #ifdef GGML_USE_NCCL
     std::vector<ncclComm_t>     comms;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    struct overlap_lane {
+        cudaStream_t stream = nullptr;
+        cudaEvent_t ready = nullptr;
+        cudaEvent_t done = nullptr;
+        int device = -1;
+
+        void init(int id) {
+            if (stream) {
+                GGML_ASSERT(device == id);
+                return;
+            }
+            device = id;
+            CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+            CUDA_CHECK(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
+        }
+        ~overlap_lane() {
+            if (stream) {
+                ggml_cuda_set_device(device);
+                CUDA_CHECK(cudaEventDestroy(ready));
+                CUDA_CHECK(cudaEventDestroy(done));
+                CUDA_CHECK(cudaStreamDestroy(stream));
+            }
+        }
+    } lanes[3];
+#endif
 #endif // GGML_USE_NCCL
 
     ~ggml_backend_cuda_comm_context() {
@@ -4416,11 +4443,10 @@ static bool ggml_cuda_set_mirrored(ggml_tensor ** dsts, size_t count, const void
 }
 
 #ifdef GGML_USE_NCCL
-static int ggml_cuda_comm_reduce_prefix(void * opaque, ggml_tensor ** tensors, ggml_cgraph ** next) {
-    auto * comm = static_cast<ggml_backend_cuda_comm_context *>(opaque);
+static bool ggml_cuda_can_reduce_prefix(ggml_backend_cuda_comm_context * comm, ggml_tensor ** tensors, ggml_cgraph ** next) {
     if (comm->try_allreduce != ggml_backend_cuda_comm_try_allreduce_nccl || comm->backends.size() != 3 ||
             comm->world_size || ggml_cuda_fusion_disabled() || ggml_cuda_graph_opt_enabled()) {
-        return 0;
+        return false;
     }
     // Validate every rank before the first enqueue. A rank with no attention
     // heads still contributes zeros through the normal NCCL path.
@@ -4433,25 +4459,33 @@ static int ggml_cuda_comm_reduce_prefix(void * opaque, ggml_tensor ** tensors, g
                 !ggml_is_matrix(x) || !ggml_is_contiguous(x) || x->ne[0] != 6656 ||
                 !ggml_cuda_muse_rows(x->ne[1]) || x->ne[1] != tensors[0]->ne[1] ||
                 g->n_nodes <= 3 || !ggml_can_fuse(g, 0, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD })) {
-            return 0;
+            return false;
         }
         auto * const * n = g->nodes;
         if (n[0]->src[0] != x || n[1]->src[0] != n[0] || n[2]->src[0] != n[1] ||
                 !n[1]->src[1] || !n[2]->src[1] || !ggml_are_same_shape(x, n[0]) || !ggml_are_same_shape(x, n[2]->src[1]) ||
                 !ggml_is_vector(n[1]->src[1]) || n[1]->src[1]->ne[0] != 6656) {
-            return 0;
+            return false;
         }
         for (auto * t : {n[0], n[1], n[2], n[1]->src[1], n[2]->src[1]}) {
             if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || !t->data || (uintptr_t) t->data % 16) {
-                return 0;
+                return false;
             }
         }
         // The F32 reduction slot can be reused by the output: the only live
         // reduction input at this point is the private BF16 NCCL buffer.
         const int output = 2;
         if (!ggml_cuda_check_fusion_memory_ranges(g, 0, 3, &output, 1, x, true)) {
-            return 0;
+            return false;
         }
+    }
+    return true;
+}
+
+static int ggml_cuda_comm_reduce_prefix(void * opaque, ggml_tensor ** tensors, ggml_cgraph ** next) {
+    auto * comm = static_cast<ggml_backend_cuda_comm_context *>(opaque);
+    if (!ggml_cuda_can_reduce_prefix(comm, tensors, next)) {
+        return 0;
     }
     if (!ggml_backend_cuda_comm_allreduce_nccl(comm, tensors, next)) {
         return 0;
@@ -4462,6 +4496,223 @@ static int ggml_cuda_comm_reduce_prefix(void * opaque, ggml_tensor ** tensors, g
     }
     return 3;
 }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Only the first 128 FFN rows may run before the second attention
+// reduction is complete. A later graph allocation may reuse the residual
+// input, so keep both the normalized head and its result off that graph.
+// MMQ first quantizes the complete activation into its own Q8_1 buffer
+// on this stream, before it writes the SwiGLU result to the same scratch.
+static void ggml_cuda_muse_ffn_part(ggml_backend_cuda_context & ctx, const nv_bfloat16 * sum,
+        ggml_tensor * const * n, int first, int rows, float * head) {
+    auto part = [=](const ggml_tensor * t) {
+        ggml_tensor v = *t;
+        v.data = (char *) v.data + first * v.nb[1];
+        v.ne[1] = rows;
+        v.nb[2] = v.nb[3] = rows * v.nb[1];
+        return v;
+    };
+    auto norm = part(n[0]);
+    auto residual = part(n[2]->src[1]);
+    auto added = part(n[2]);
+    added.src[1] = &residual;
+    ggml_tensor * post[] = { &norm, n[1], &added };
+    ggml_cuda_muse_post_norm(sum + first * 6656, post, ctx.stream());
+
+    auto pre = part(n[3]);
+    auto scaled = part(n[4]);
+    auto glu = part(n[7]);
+    pre.src[0] = &added;
+    scaled.src[0] = &pre;
+    // The full graph owns the MMVQ back-link. Slices use private MMQ
+    // quantization and must never publish a partial conversion to it.
+    scaled.extra = nullptr;
+    if (!first) {
+        scaled.data = glu.data = head;
+    }
+    ggml_cuda_op_rms_norm_fused(ctx, &pre, &scaled);
+    ggml_cuda_muse_ffn_slice(ctx, n, &scaled, &glu);
+    if (first) {
+        CUDA_CHECK(cudaMemcpyAsync(n[7]->data, head, first * n[7]->nb[1], cudaMemcpyDeviceToDevice, ctx.stream()));
+    }
+}
+
+// The last node is the gated attention output projection. Only two ranks have
+// heads. Do not change the NCCL message size for three nonzero FFN inputs,
+// where a different reduction tree can change BF16 rounding.
+template<bool ffn>
+static bool ggml_cuda_comm_muse_overlap(void * opaque, ggml_cgraph ** current, ggml_cgraph ** next,
+        int skip, ggml_status * status) {
+    auto * comm = static_cast<ggml_backend_cuda_comm_context *>(opaque);
+    if (!comm || comm->backends.size() != 3 || (skip != 0 && skip != 3)) {
+        return false;
+    }
+    ggml_tensor * x[3];
+    ggml_backend_cuda_context * ctx[3];
+    int active = 0;
+    for (int j = 0; j < 3; ++j) {
+        const auto * g = current[j];
+        if (g->n_nodes <= skip) {
+            return false;
+        }
+        x[j] = g->nodes[g->n_nodes - 1];
+        const auto * t = x[j];
+        if (t->op != GGML_OP_MUL_MAT || !ggml_cuda_muse_rows(t->ne[1]) || t->ne[0] != 6656 ||
+                strncmp(t->name, "attn_o_proj", 11) || !ggml_node_has_n_uses(g, g->n_nodes - 1, 1)) {
+            return false;
+        }
+        ctx[j] = (ggml_backend_cuda_context *) comm->backends[j]->context;
+        if (!(t->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+            continue;
+        }
+        ++active;
+        const auto * w = t->src[0];
+        const auto * a = t->src[1];
+        if (!w || !a || w->type != GGML_TYPE_Q8_0 || a->type != GGML_TYPE_F32 || w->ne[0] != 2048 ||
+                w->ne[1] != 6656 || a->ne[0] != 2048 || a->ne[1] != t->ne[1] || t->view_src ||
+                !ggml_cuda_should_use_mmq(w->type, GGML_CUDA_CC_TURING, t->ne[1], 0) ||
+                !ggml_cuda_muse_can_slice(t, ctx[j]->device)) {
+            return false;
+        }
+        for (auto * v : { w, a, t }) {
+            if (!v->buffer || !ggml_backend_buft_is_cuda(v->buffer->buft) ||
+                    ((ggml_backend_cuda_buffer_context *) v->buffer->context)->device != ctx[j]->device ||
+                    !v->data || (uintptr_t) v->data % 16 || !ggml_is_matrix(v) || !ggml_is_contiguous(v)) {
+                return false;
+            }
+            if (v != t && (uintptr_t) v->data < (uintptr_t) t->data + ggml_nbytes(t) &&
+                          (uintptr_t) t->data < (uintptr_t) v->data + ggml_nbytes(v)) {
+                return false;
+            }
+        }
+    }
+    if (active != 2 || !ggml_cuda_can_reduce_prefix(comm, x, next)) {
+        return false;
+    }
+    for (auto * c : ctx) {
+        ggml_cuda_set_device(c->device);
+        cudaStreamCaptureStatus capture;
+        CUDA_CHECK(cudaStreamIsCapturing(c->stream(), &capture));
+        if (capture != cudaStreamCaptureStatusNone) {
+            return false;
+        }
+    }
+
+    if (ffn) {
+        int narrow = 0;
+        for (int j = 0; j < 3; ++j) {
+            ggml_cuda_set_device(ctx[j]->device);
+            const auto * g = next[j];
+            if (g->n_nodes != 9) {
+                return false;
+            }
+            const auto hidden = g->nodes[7]->ne[0];
+            if ((hidden != 6144 && hidden != 6912) || !ggml_cuda_muse_can_start_ffn(g, (int) hidden)) {
+                return false;
+            }
+            narrow += hidden == 6144;
+        }
+        if (narrow != 1) {
+            return false;
+        }
+    }
+
+    // From here on no fallback is allowed. Retain the original use counts but
+    // force CUDA Graph to validate the shortened graph before replay.
+    *status = GGML_STATUS_SUCCESS;
+    for (int j = 0; j < 3; ++j) {
+        ggml_cgraph graph = *current[j];
+        graph.nodes += skip;
+        graph.n_nodes -= skip + 1;
+        graph.uid = 0;
+        if (graph.n_nodes) {
+            *status = ggml_backend_graph_compute_async(comm->backends[j], &graph);
+            if (*status != GGML_STATUS_SUCCESS) {
+                return true;
+            }
+        }
+    }
+
+    const int rows = (int) x[0]->ne[1];
+    constexpr int width = 6656;
+    constexpr int head = 128;
+    ggml_cuda_pool_alloc<nv_bfloat16> tmp[3];
+    ggml_cuda_pool_alloc<float> saved[3];
+    auto to_bf16 = ggml_get_to_bf16_cuda(GGML_TYPE_F32);
+    for (int j = 0; j < 3; ++j) {
+        ggml_cuda_set_device(ctx[j]->device);
+        comm->lanes[j].init(ctx[j]->device);
+        tmp[j].pool = &ctx[j]->pool();
+        tmp[j].alloc(width * rows);
+        if (ffn) {
+            saved[j].pool = &ctx[j]->pool();
+            saved[j].alloc(head * 6912);
+        }
+    }
+
+    for (int first : { 0, head }) {
+        const int count = first ? rows - head : head;
+        const int offset = width * first;
+        const int size = width * count;
+        for (int j = 0; j < 3; ++j) {
+            ggml_cuda_set_device(ctx[j]->device);
+            const auto main = ctx[j]->stream();
+            auto & lane = comm->lanes[j];
+            if (x[j]->flags & GGML_TENSOR_FLAG_COMPUTE) {
+                ggml_cuda_muse_proj_slice(*ctx[j], x[j], first, count);
+                to_bf16((float *) x[j]->data + offset, tmp[j].get() + offset, size, main);
+            } else {
+                CUDA_CHECK(cudaMemsetAsync(tmp[j].get() + offset, 0, size * sizeof(nv_bfloat16), main));
+            }
+            CUDA_CHECK(cudaGetLastError());
+            // Each wait binds to the most recent record, before ready is reused.
+            CUDA_CHECK(cudaEventRecord(lane.ready, main));
+            CUDA_CHECK(cudaStreamWaitEvent(lane.stream, lane.ready, 0));
+        }
+        NCCL_CHECK(ncclGroupStart());
+        for (int j = 0; j < 3; ++j) {
+            auto * ptr = tmp[j].get() + offset;
+            NCCL_CHECK(ncclAllReduce(ptr, ptr, size, ncclBfloat16, ncclSum, comm->comms[j], comm->lanes[j].stream));
+        }
+        NCCL_CHECK(ncclGroupEnd());
+        if (ffn && first == 0) {
+            // Record the first completion now, but enqueue its wait only
+            // after both projections and both NCCL groups are submitted.
+            for (int j = 0; j < 3; ++j) {
+                ggml_cuda_set_device(ctx[j]->device);
+                auto & lane = comm->lanes[j];
+                CUDA_CHECK(cudaEventRecord(lane.done, lane.stream));
+            }
+        }
+    }
+    // Each wait observes the preceding record, even when done is re-recorded
+    // for the tail. No CPU barrier, no partial FFN collective.
+    for (int j = 0; j < 3; ++j) {
+        ggml_cuda_set_device(ctx[j]->device);
+        auto & lane = comm->lanes[j];
+        if (ffn) {
+            CUDA_CHECK(cudaStreamWaitEvent(ctx[j]->stream(), lane.done, 0));
+            ggml_cuda_muse_ffn_part(*ctx[j], tmp[j].get(), next[j]->nodes, 0, head, saved[j].get());
+        }
+        CUDA_CHECK(cudaEventRecord(lane.done, lane.stream));
+        CUDA_CHECK(cudaStreamWaitEvent(ctx[j]->stream(), lane.done, 0));
+        if (ffn) {
+            ggml_cuda_muse_ffn_part(*ctx[j], tmp[j].get(), next[j]->nodes, head, rows - head, saved[j].get());
+        } else {
+            ggml_cuda_muse_post_norm(tmp[j].get(), next[j]->nodes, ctx[j]->stream());
+        }
+        CUDA_CHECK(cudaGetLastError());
+    }
+    static const bool timing = ggml_cuda_env_flag("LLAMA_MUSE_TIMING");
+    static thread_local bool seen[3] = {};
+    const int slot = rows == 512 ? 0 : rows == 640 ? 1 : 2;
+    if (timing && !seen[slot]) {
+        fprintf(stderr, "Muse TP3 overlap rows=%d head=%d ffn=%d\n", rows, head, (int) ffn);
+        seen[slot] = true;
+    }
+    return true;
+}
+#endif
 #endif
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
@@ -4476,6 +4727,17 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
         return (void *) ggml_cuda_set_mirrored;
     }
 #ifdef GGML_USE_NCCL
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if ((strcmp(name, "ggml_backend_comm_muse_overlap") == 0 ||
+            strcmp(name, "ggml_backend_comm_muse_ffn_overlap") == 0) && ggml_cuda_env_flag("GGML_SM75_MUSE_OVERLAP") &&
+            ggml_cuda_env_flag("GGML_SM75_MUSE_NORM") && getenv("GGML_SM75_MUSE_PROJ") &&
+            strcmp(getenv("GGML_SM75_MUSE_PROJ"), "1") == 0) {
+        if (strcmp(name, "ggml_backend_comm_muse_ffn_overlap") == 0) {
+            return ggml_cuda_env_flag("GGML_SM75_MUSE_FFN_OVERLAP") ? (void *) ggml_cuda_comm_muse_overlap<true> : nullptr;
+        }
+        return (void *) ggml_cuda_comm_muse_overlap<false>;
+    }
+#endif
     if (strcmp(name, "ggml_backend_comm_reduce_prefix") == 0 && ggml_cuda_env_flag("GGML_SM75_MUSE_NORM")) {
         return (void *) ggml_cuda_comm_reduce_prefix;
     }

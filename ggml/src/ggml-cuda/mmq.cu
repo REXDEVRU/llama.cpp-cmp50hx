@@ -40,14 +40,66 @@ static __global__ __launch_bounds__(256) void muse_q8_proj(
 #endif
 }
 
-static bool try_muse_q8_proj(const mmq_args & a, cudaStream_t stream) {
+// Muse FFN on TP3. In the regular fused MMQ each CTA already owns a
+// complete tile of 64 up and 64 gate rows. Keep its K loop and write-back.
+static __global__ __launch_bounds__(256) void muse_q8_ffn(
+        const char * up, const char * gate, const int * y, float * dst, int rows, int cols) {
+#if __CUDA_ARCH__ == 750
+    constexpr int tile = 128;
+    constexpr int blocks = 6656 / QK8_0;
+    static_assert(ggml_cuda_mmq_get_I(GGML_TYPE_Q8_0, tile, false, GGML_PREC_Q8) == tile);
+    static_assert(ggml_cuda_mmq_get_nthreads(GGML_TYPE_Q8_0, tile, false, GGML_PREC_Q8) == 256);
+    extern __shared__ int indices[];
+    const int tid = threadIdx.y * 32 + threadIdx.x;
+    if (tid < tile) {
+        indices[tid] = tid;
+    }
+    __syncthreads();
+    const int row = blockIdx.y * (tile/2);
+    const int col = blockIdx.x * tile;
+    mul_mat_q_process_tile<GGML_TYPE_Q8_0, tile, false, false, GGML_PREC_Q8, true>(
+        up, gate, row * blocks, y + col * (sizeof(block_q8_1_mmq)/sizeof(int)), indices,
+        dst, col * rows + row, nullptr, nullptr, GGML_GLU_OP_SWIGLU, 0.0f, nullptr, nullptr,
+        blocks, cols, rows, rows - row - 1, tile, 0, blocks, GGML_TYPE_F32);
+#else
+    NO_DEVICE_CODE;
+#endif
+}
+
+static bool try_muse_q8_ffn(const mmq_args & a, cudaStream_t stream, bool slice) {
+    if (!slice || !a.fusion.gate || a.fusion.glu_op != GGML_GLU_OP_SWIGLU ||
+            a.fusion.x_scale || a.fusion.gate_scale || a.y_scale || a.ids_dst ||
+            a.type_x != GGML_TYPE_Q8_0 || a.type_dst != GGML_TYPE_F32 || a.J_best != 128 ||
+            a.ncols_x != 6656 || a.stride_row_x != 6656 / QK8_0 ||
+            (a.nrows_x != 6912 && a.nrows_x != 6144) || a.nrows_dst != a.nrows_x ||
+            a.nchannels_x != 1 || a.nchannels_y != 1 || a.nsamples_x != 1 || a.nsamples_y != 1 ||
+            a.ncols_y != a.ncols_dst || a.ntj * 128 != a.ncols_dst) {
+        return false;
+    }
+    const auto & dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
+    if (dev.cc != GGML_CUDA_CC_TURING || ggml_cuda_highest_compiled_arch(dev.cc) != GGML_CUDA_CC_TURING ||
+            dev.nsm != 56) {
+        return false;
+    }
+    const auto config = ggml_cuda_mmq_get_config(GGML_TYPE_Q8_0, 128, false, dev.cc, GGML_PREC_Q8);
+    const int bytes = mmq_get_nbytes_shared(config, dev.cc);
+    if (bytes > dev.smpbo) {
+        return false;
+    }
+    CUDA_SET_SHARED_MEMORY_LIMIT(muse_q8_ffn, bytes);
+    muse_q8_ffn<<<dim3(a.ntj, a.nrows_x/64), dim3(32, 8), bytes, stream>>>(
+        a.x, (const char *) a.fusion.gate, a.y, (float *) a.dst, a.nrows_x, a.ncols_dst);
+    return true;
+}
+
+static bool try_muse_q8_proj(const mmq_args & a, cudaStream_t stream, bool slice) {
     static const bool enabled = [] {
         const char * value = getenv("GGML_SM75_MUSE_PROJ");
         return value && strcmp(value, "1") == 0;
     }();
     if (!enabled || a.type_x != GGML_TYPE_Q8_0 || a.type_dst != GGML_TYPE_F32 || a.J_best != 128 ||
             a.nrows_x != 6656 || a.nrows_dst != 6656 || a.nchannels_y != 1 || a.nsamples_y != 1 ||
-            !ggml_cuda_muse_rows(a.ncols_dst) ||
+            (!slice && !ggml_cuda_muse_rows(a.ncols_dst)) || a.ncols_y != a.ncols_dst || a.ntj * 128 != a.ncols_dst ||
             (a.ncols_x != 2048 && a.ncols_x != 6144 && a.ncols_x != 6912) ||
             a.stride_row_x != a.ncols_x / QK8_0) {
         return false;
@@ -57,7 +109,7 @@ static bool try_muse_q8_proj(const mmq_args & a, cudaStream_t stream) {
             dev.nsm != 56) {
         return false;
     }
-    // 312, 260 and 208 tiles on 56 SMs each cross the 90% threshold for unsplit K.
+    // 312, 260, 208, 156 and 104 tiles on 56 SMs each cross the 90% threshold for unsplit K.
     const auto config = ggml_cuda_mmq_get_config(GGML_TYPE_Q8_0, 128, false, dev.cc, GGML_PREC_Q8);
     const int bytes = mmq_get_nbytes_shared(config, dev.cc);
     if (bytes > dev.smpbo) {
@@ -244,7 +296,7 @@ static int ggml_cuda_mmq_get_J_best(
 
 static void ggml_cuda_mul_mat_q_impl(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-        const ggml_cuda_mm_fusion_args_host * fusion, ggml_tensor * const * group, int count) {
+        const ggml_cuda_mm_fusion_args_host * fusion, ggml_tensor * const * group, int count, bool slice = false) {
     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
@@ -392,10 +444,14 @@ static void ggml_cuda_mul_mat_q_impl(
             ne03, ne13, s03, s13, s3,
             ntj, J_best, fusion_device};
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-        if (!fusion && !group && prec_src1 == GGML_PREC_Q8 && try_muse_q8_proj(args, stream)) {
+        if (gate && !group && prec_src1 == GGML_PREC_Q8 && try_muse_q8_ffn(args, stream, slice)) {
+            return;
+        }
+        if (!fusion && !group && prec_src1 == GGML_PREC_Q8 && try_muse_q8_proj(args, stream, slice)) {
             return;
         }
 #endif
+        GGML_ASSERT(!slice); // Never silently change arithmetic after the first collective.
         ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
         // The group is 2D and contiguous. Only output height and the corresponding
         // strides vary. Reuse this allocation on the same stream until the last launch.
@@ -502,6 +558,50 @@ void ggml_cuda_mul_mat_q(
         const ggml_cuda_mm_fusion_args_host * fusion) {
     ggml_cuda_mul_mat_q_impl(ctx, src0, src1, ids, dst, fusion, nullptr, 1);
 }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+bool ggml_cuda_muse_can_slice(const ggml_tensor * dst, int device) {
+    const auto & dev = ggml_cuda_info().devices[device];
+    if (dev.cc != GGML_CUDA_CC_TURING || ggml_cuda_highest_compiled_arch(dev.cc) != GGML_CUDA_CC_TURING ||
+            dev.nsm != 56 || ggml_cuda_mmq_get_prec_src1(GGML_TYPE_Q8_0, ggml_prec_get_src(dst, 1), dev.cc) != GGML_PREC_Q8) {
+        return false;
+    }
+    const auto cfg = ggml_cuda_mmq_get_config(GGML_TYPE_Q8_0, 128, false, dev.cc, GGML_PREC_Q8);
+    if (mmq_get_nbytes_shared(cfg, dev.cc) > dev.smpbo) {
+        return false;
+    }
+    for (int cols : { (int) dst->ne[1], 128, (int) dst->ne[1] - 128 }) {
+        int threads = 0;
+        if (ggml_cuda_mmq_get_J_best(GGML_TYPE_Q8_0, cols, false, dev.cc, dev.smpbo, GGML_PREC_Q8, &threads) != 128) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Only whole J128 tiles. Even the 96-tile shard of a 128-token head
+// must use one CTA per tile rather than selecting Stream-K by occupancy.
+void ggml_cuda_muse_ffn_slice(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes,
+                              ggml_tensor * activation, ggml_tensor * out) {
+    ggml_cuda_mm_fusion_args_host fusion{};
+    fusion.gate = nodes[5]->src[0];
+    fusion.glu_op = GGML_GLU_OP_SWIGLU;
+    fusion.glu_limit = ggml_get_op_params_f32(nodes[7], 3);
+    fusion.prec_src1 = ggml_prec_get_src(nodes[6], 1);
+    ggml_cuda_mul_mat_q_impl(ctx, nodes[6]->src[0], activation, nullptr, out, &fusion, nullptr, 1, true);
+}
+
+void ggml_cuda_muse_proj_slice(ggml_backend_cuda_context & ctx, ggml_tensor * dst, int first, int rows) {
+    ggml_tensor act = *dst->src[1], out = *dst;
+    for (auto * t : { &act, &out }) {
+        t->data = (char *) t->data + first * t->nb[1];
+        t->ne[1] = rows;
+        t->nb[2] = t->nb[3] = rows * t->nb[1];
+    }
+    out.src[1] = &act;
+    ggml_cuda_mul_mat_q_impl(ctx, out.src[0], &act, nullptr, &out, nullptr, nullptr, 1, true);
+}
+#endif
 
 void ggml_cuda_muse_q8_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, int count) {
     ggml_cuda_mul_mat_q_impl(ctx, nodes[0]->src[0], nodes[0]->src[1], nullptr, nodes[0], nullptr, nodes, count);

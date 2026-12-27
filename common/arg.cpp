@@ -5043,6 +5043,18 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
         [](common_params &, int) { /* preset only */ }
     ).set_env(COMMON_ARG_PRESET_SM75_MUSE_SCHED).set_preset_only());
 
+
+    args.push_back(common_arg(
+        {"sm75-muse-overlap"}, "0|1",
+        "overlap Muse TP3 prefill attention projection with NCCL AllReduce",
+        [](common_params &, int) { /* preset only */ }
+    ).set_env(COMMON_ARG_PRESET_SM75_MUSE_OVERLAP).set_preset_only());
+
+    args.push_back(common_arg(
+        {"sm75-muse-ffn-overlap"}, "0|1",
+        "start Muse FFN gate/up during the second attention AllReduce (requires sm75-muse-overlap)",
+        [](common_params &, int) { /* preset only */ }
+    ).set_env(COMMON_ARG_PRESET_SM75_MUSE_FFN_OVERLAP).set_preset_only());
     args.push_back(common_arg(
         {"sm75-muse-640"}, "0|1",
         "allow enabled SM75 Muse prefill kernels on 640-row inputs",
