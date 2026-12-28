@@ -5056,6 +5056,11 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
         [](common_params &, int) { /* preset only */ }
     ).set_env(COMMON_ARG_PRESET_SM75_MUSE_FFN_OVERLAP).set_preset_only());
     args.push_back(common_arg(
+        {"sm75-muse-unified"}, "0|1",
+        "pack Muse Q8_0 gate/up weights once at load on supported SM75 TP3 devices",
+        [](common_params &, int) { /* preset only */ }
+    ).set_env(COMMON_ARG_PRESET_SM75_MUSE_UNIFIED).set_preset_only());
+    args.push_back(common_arg(
         {"sm75-muse-640"}, "0|1",
         "allow enabled SM75 Muse prefill kernels on 640-row inputs",
         [](common_params &, int) { /* preset only */ }

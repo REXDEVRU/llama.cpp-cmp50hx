@@ -10,6 +10,8 @@ struct ggml_topk_pair {
 // Collect k candidates per output row from each vocabulary shard. Returns
 // the number of shards written to host memory, or zero for unsupported layouts.
 extern "C" {
+GGML_API bool ggml_backend_meta_muse_pair(ggml_tensor * gate, ggml_tensor * up, bool commit);
+
 GGML_API int ggml_backend_meta_topk(ggml_backend_t backend, const ggml_tensor * tensor,
                                     int k, void * host, size_t capacity);
 

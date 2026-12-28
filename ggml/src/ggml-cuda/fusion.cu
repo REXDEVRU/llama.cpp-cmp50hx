@@ -15,6 +15,7 @@
 #include "norm.cuh"
 #include "rope.cuh"
 #include "sm75-muse.cuh"
+#include "sm75-unified.cuh"
 #include "snake.cuh"
 #include "softcap.cuh"
 #include "ssm-conv.cuh"
@@ -2069,6 +2070,7 @@ static bool ggml_cuda_mul_mat_vec_q_group_supported(const int cc) {
 
 // a MUL_MAT that an MMVQ group may take, by checks that do not depend on the batch size or GGML_TENSOR_FLAG_COMPUTE
 static bool ggml_cuda_mul_mat_vec_q_group_candidate(const ggml_tensor * node) {
+    if (node->op == GGML_OP_MUL_MAT && muse_packed(node->src[0])) return false;
     if (node->op != GGML_OP_MUL_MAT || node->type != GGML_TYPE_F32 || node->src[1]->type != GGML_TYPE_F32) {
         return false;
     }
@@ -2302,6 +2304,30 @@ static int ggml_cuda_try_muse_q8(ggml_backend_cuda_context * ctx, const ggml_cgr
 
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    auto ** nodes = cgraph->nodes + i;
+    if (nodes[0]->op == GGML_OP_MUL_MAT && muse_packed(nodes[0]->src[0])) {
+        // Unmatched packed nodes must bypass ordinary fusions.
+        if (i + 2 >= cgraph->n_nodes || nodes[1]->op != GGML_OP_MUL_MAT || nodes[2]->op != GGML_OP_GLU ||
+                !ggml_cuda_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, {})) return 0;
+        auto * glu = nodes[2];
+        auto * g = glu->src[0];
+        auto * u = glu->src[1];
+        if (!((nodes[0] == g && nodes[1] == u) || (nodes[0] == u && nodes[1] == g)) ||
+                !muse_packed(g->src[0]) || !muse_packed(u->src[0]) || g->src[1] != u->src[1] ||
+                ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU ||
+                ggml_get_src_scale(g, 0) || ggml_get_src_scale(u, 0)) return 0;
+        for (auto * t : { g, u, glu, u->src[1] }) {
+            if (!t->data || t->type != GGML_TYPE_F32 || !ggml_is_matrix(t) ||
+                    !ggml_is_contiguous(t) || t->ne[1] != glu->ne[1]) return 0;
+        }
+        if (u->src[1]->ne[0] != 6656 || glu->ne[0] != g->src[0]->ne[1] ||
+                !ggml_are_same_shape(g, glu) || !ggml_are_same_shape(u, glu)) return 0;
+        muse_pair(*cuda_ctx, g, u, glu, ggml_cuda_should_fuse_mul_mat_q(u, g, glu),
+                  ggml_cuda_should_fuse_mul_mat_vec_q(u));
+        return 2;
+    }
+#endif
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
     }

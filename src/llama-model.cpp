@@ -20,6 +20,7 @@
 
 #include "ggml.h"
 #include "ggml-cpp.h"
+#include "ggml-meta-replica.h"
 
 #include <algorithm>
 #include <cassert>
@@ -2235,6 +2236,24 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     load_tensors_hadamard();
+
+    // All GGUF uploads and any CPU-side transformations must finish first.
+    const char * unified = std::getenv("GGML_SM75_MUSE_UNIFIED");
+    if (arch == LLM_ARCH_MUSE_GLIMMER && hparams.n_layer() == 52 &&
+            unified && std::strcmp(unified, "1") == 0) {
+        for (int i = 0; i < 52; ++i) {
+            if (!ggml_backend_meta_muse_pair(layers[i].ffn_gate, layers[i].ffn_up, false)) {
+                LLAMA_LOG_WARN("muse-unified incompatible layer=%d, keeping native weights\n", i);
+                return true;
+            }
+        }
+        for (int i = 0; i < 52; ++i) {
+            if (!ggml_backend_meta_muse_pair(layers[i].ffn_gate, layers[i].ffn_up, true)) {
+                throw std::runtime_error("muse-unified failed during conversion");
+            }
+        }
+        fprintf(stderr, "load_tensors: Muse Q8_0 gate/up packed layers=52 ranks=3\n");
+    }
 
     return true;
 }

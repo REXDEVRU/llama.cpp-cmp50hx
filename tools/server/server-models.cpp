@@ -1408,6 +1408,11 @@ void server_models::load(const std::string & name, const load_options & opts) {
                 inst.meta.preset.get_option(COMMON_ARG_PRESET_SM75_MUSE_FFN_OVERLAP, muse_ffn_overlap)) {
             set_child_env(child_env, "GGML_SM75_MUSE_FFN_OVERLAP", common_arg_utils::is_truthy(muse_ffn_overlap) ? "1" : "0");
         }
+        std::string muse_unified;
+        if (opts.role != SERVER_ROLE_DOWNLOAD &&
+                inst.meta.preset.get_option(COMMON_ARG_PRESET_SM75_MUSE_UNIFIED, muse_unified)) {
+            set_child_env(child_env, "GGML_SM75_MUSE_UNIFIED", common_arg_utils::is_truthy(muse_unified) ? "1" : "0");
+        }
         std::string muse_640;
         if (opts.role != SERVER_ROLE_DOWNLOAD &&
                 inst.meta.preset.get_option(COMMON_ARG_PRESET_SM75_MUSE_640, muse_640)) {

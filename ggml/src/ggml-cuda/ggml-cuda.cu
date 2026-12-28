@@ -38,6 +38,7 @@
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/norm.cuh"
 #include "ggml-cuda/sm75-muse.cuh"
+#include "ggml-cuda/sm75-unified.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
 #include "ggml-cuda/out-prod.cuh"
@@ -1228,6 +1229,7 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
 }
 
 static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
+    GGML_ASSERT(!muse_packed(tensor));
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
@@ -1236,6 +1238,7 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
 }
 
 static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    GGML_ASSERT(!muse_packed(tensor));
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
@@ -1255,12 +1258,19 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (muse_packed(tensor)) {
+        muse_read(cudaStreamPerThread, tensor, data, offset, size, 1, size, size);
+        return;
+    }
+#endif
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
 static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, const void * data,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+    GGML_ASSERT(!muse_packed(tensor));
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
@@ -1282,6 +1292,12 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (muse_packed(tensor)) {
+        muse_read(cudaStreamPerThread, tensor, data, offset, size, n_copies, stride_tensor, stride_data);
+        return;
+    }
+#endif
     // Muse Q8_0 KV checkpoints interleave two 128-element head shards on
     // the host. A pitched transfer to pageable memory can stage every row
     // separately. Copy the contiguous shard once, then fill only our half.
@@ -1314,6 +1330,7 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
 }
 
 static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, struct ggml_tensor * const * tensors, const void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
+    for (size_t j = 0; j < n_tensors; ++j) GGML_ASSERT(!muse_packed(tensors[j]));
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
@@ -1339,6 +1356,14 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, 
 }
 
 static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, const struct ggml_tensor * const * tensors, void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
+    for (size_t j = 0; j < n_tensors; ++j) {
+        if (sizes[j] && muse_packed(tensors[j])) {
+            for (size_t i = 0; i < n_tensors; ++i) {
+                if (sizes[i]) ggml_backend_cuda_buffer_get_tensor(buffer, tensors[i], data[i], offsets[i], sizes[i]);
+            }
+            return;
+        }
+    }
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
@@ -1364,6 +1389,7 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, 
 }
 
 static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
+    if (muse_packed(src) || muse_packed(dst)) return false;
     if (ggml_backend_buffer_is_cuda(src->buffer)) {
         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src->buffer->context;
         ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
@@ -2462,6 +2488,7 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
 }
 
 static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    GGML_ASSERT(!muse_packed(tensor));
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
@@ -2476,11 +2503,19 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (muse_packed(tensor)) {
+        ggml_cuda_set_device(cuda_ctx->device);
+        muse_read(cuda_ctx->stream(), tensor, data, offset, size, 1, size, size);
+        return;
+    }
+#endif
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
 }
 
 static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct ggml_tensor * tensor, const void * data,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+    GGML_ASSERT(!muse_packed(tensor));
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
@@ -2497,11 +2532,19 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const 
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (muse_packed(tensor)) {
+        ggml_cuda_set_device(cuda_ctx->device);
+        muse_read(cuda_ctx->stream(), tensor, data, offset, size, n_copies, stride_tensor, stride_data);
+        return;
+    }
+#endif
     CUDA_CHECK(cudaMemcpy2DAsync(
         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
 }
 
 static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
+    if (muse_packed(src) || muse_packed(dst)) return false;
     ggml_backend_buffer_t buf_src = src->view_src ? src->view_src->buffer : src->buffer;
     ggml_backend_buffer_t buf_dst = dst->view_src ? dst->view_src->buffer : dst->buffer;
 
@@ -2963,7 +3006,16 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 GGML_UNUSED(integrated);
 #endif  // NDEBUG
 
-                bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                bool ok;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+                if (node->op == GGML_OP_MUL_MAT && muse_packed(node->src[0])) {
+                    muse_single(*cuda_ctx, node);
+                    ok = true;
+                } else
+#endif
+                {
+                    ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                }
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
@@ -4531,7 +4583,11 @@ static void ggml_cuda_muse_ffn_part(ggml_backend_cuda_context & ctx, const nv_bf
         scaled.data = glu.data = head;
     }
     ggml_cuda_op_rms_norm_fused(ctx, &pre, &scaled);
-    ggml_cuda_muse_ffn_slice(ctx, n, &scaled, &glu);
+    if (muse_packed(n[5]->src[0]) || muse_packed(n[6]->src[0])) {
+        muse_slice(ctx, n[5]->src[0], n[6]->src[0], scaled, glu);
+    } else {
+        ggml_cuda_muse_ffn_slice(ctx, n, &scaled, &glu);
+    }
     if (first) {
         CUDA_CHECK(cudaMemcpyAsync(n[7]->data, head, first * n[7]->nb[1], cudaMemcpyDeviceToDevice, ctx.stream()));
     }
@@ -4728,6 +4784,10 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
 #ifdef GGML_USE_NCCL
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (strcmp(name, "ggml_backend_cuda_muse_pack") == 0 && ggml_cuda_env_flag("GGML_SM75_MUSE_UNIFIED") &&
+            !ggml_cuda_graph_opt_enabled() && !ggml_cuda_fusion_disabled()) {
+        return (void *) muse_pack_pair;
+    }
     if ((strcmp(name, "ggml_backend_comm_muse_overlap") == 0 ||
             strcmp(name, "ggml_backend_comm_muse_ffn_overlap") == 0) && ggml_cuda_env_flag("GGML_SM75_MUSE_OVERLAP") &&
             ggml_cuda_env_flag("GGML_SM75_MUSE_NORM") && getenv("GGML_SM75_MUSE_PROJ") &&

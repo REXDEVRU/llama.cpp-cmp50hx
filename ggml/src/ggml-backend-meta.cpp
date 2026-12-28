@@ -1365,6 +1365,43 @@ ggml_tensor * ggml_backend_meta_read_replica(ggml_tensor * tensor, ggml_backend_
     return nullptr;
 }
 
+bool ggml_backend_meta_muse_pair(ggml_tensor * gate, ggml_tensor * up, bool commit) {
+    for (auto * t : {gate, up}) {
+        if (!t || !t->buffer || !ggml_backend_buffer_is_meta(t->buffer) || t->view_src ||
+                t->op != GGML_OP_NONE || t->type != GGML_TYPE_Q8_0 || !ggml_is_matrix(t) ||
+                t->ne[0] != 6656 || t->ne[1] != 19968 || ggml_backend_meta_buffer_n_bufs(t->buffer) != 3) {
+            return false;
+        }
+        const auto split = ggml_backend_meta_get_split_state(t, false);
+        if (split.axis != GGML_BACKEND_SPLIT_AXIS_1 || split.n_segments != 1 || split.nr[0] != 1) return false;
+    }
+    using pack_fn = bool (*)(ggml_tensor *, ggml_tensor *, int, bool);
+    ggml_tensor * g[3], * u[3];
+    pack_fn pack[3];
+    for (int i = 0; i < 3; ++i) {
+        g[i] = ggml_backend_meta_buffer_simple_tensor(gate, i);
+        u[i] = ggml_backend_meta_buffer_simple_tensor(up, i);
+        if (!g[i] || !u[i] || !g[i]->buffer || g[i]->buffer != u[i]->buffer) return false;
+        const auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(g[i]->buffer));
+        if (!dev) return false;
+        const auto reg = ggml_backend_dev_backend_reg(dev);
+        pack[i] = (pack_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_muse_pack");
+        if (!pack[i] || !pack[i](g[i], u[i], i, false)) {
+            GGML_LOG_WARN("muse-unified incompatible rank=%d gate=%lld up=%lld adjacent=%d hook=%d\n",
+                    i, (long long) g[i]->ne[1], (long long) u[i]->ne[1],
+                    g[i]->data && (char *) g[i]->data + ggml_nbytes(g[i]) == u[i]->data, pack[i] != nullptr);
+            return false;
+        }
+    }
+    if (commit) {
+        // The loader discards this model on a runtime failure after the first write.
+        for (int i = 0; i < 3; ++i) {
+            if (!pack[i](g[i], u[i], i, true)) return false;
+        }
+    }
+    return true;
+}
+
 static void * ggml_backend_meta_buffer_get_base(ggml_backend_buffer_t buffer) {
     GGML_UNUSED(buffer);
     return (void *) 0x1000000000000000; // FIXME

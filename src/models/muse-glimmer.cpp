@@ -1,4 +1,6 @@
 #include "models.h"
+#include <cstdlib>
+#include <cstring>
 
 void llama_model_muse_glimmer::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -21,6 +23,8 @@ void llama_model_muse_glimmer::load_arch_hparams(llama_model_loader & ml) {
 
 void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader &) {
     LLAMA_LOAD_LOCALS;
+    const char * flag = std::getenv("GGML_SM75_MUSE_UNIFIED");
+    const bool paired = flag && std::strcmp(flag, "1") == 0 && n_layer == 52 && n_embd == 6656;
 
     tok_embd    = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,  "weight"), {n_embd, n_vocab}, 0);
     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
@@ -50,8 +54,14 @@ void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader &) {
 
         // Dense FFN (unlike afmoe, no MoE branches).
         layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd, n_ff}, 0);
+        // Preserve the stock allocation order unless TP3 packing was requested.
+        if (paired) {
+            layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, 0);
+        }
         layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, 0);
-        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, 0);
+        if (!paired) {
+            layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, 0);
+        }
     }
 }
 
