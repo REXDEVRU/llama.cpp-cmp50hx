@@ -1453,6 +1453,11 @@ void server_models::load(const std::string & name, const load_options & opts) {
                 inst.meta.preset.get_option(COMMON_ARG_PRESET_SM75_MUSE_PROJ, muse_proj)) {
             set_child_env(child_env, "GGML_SM75_MUSE_PROJ", common_arg_utils::is_truthy(muse_proj) ? "1" : "0");
         }
+        std::string k_mmvq_8;
+        if (opts.role != SERVER_ROLE_DOWNLOAD &&
+                inst.meta.preset.get_option(COMMON_ARG_PRESET_SM75_K_MMVQ_8, k_mmvq_8)) {
+            set_child_env(child_env, "GGML_SM75_K_MMVQ_8", common_arg_utils::is_truthy(k_mmvq_8) ? "1" : "0");
+        }
         std::string local;
         if (opts.role != SERVER_ROLE_DOWNLOAD &&
                 inst.meta.preset.get_option(COMMON_ARG_PRESET_SM75_NCCL_LOCAL, local)) {

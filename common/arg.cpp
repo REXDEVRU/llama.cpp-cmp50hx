@@ -5109,6 +5109,12 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
     ).set_env(COMMON_ARG_PRESET_SM75_MUSE_PROJ).set_preset_only());
 
     args.push_back(common_arg(
+        {"sm75-k-mmvq-8"}, "0|1",
+        "use the upstream dense MMVQ cutoff of 8 for Q4_K, Q5_K and Q6_K on SM75",
+        [](common_params &, int) { /* preset only */ }
+    ).set_env(COMMON_ARG_PRESET_SM75_K_MMVQ_8).set_preset_only());
+
+    args.push_back(common_arg(
         {"sm75-nccl-local"}, "0|1",
         "bind NCCL worker allocations to each GPU's host NUMA node (Linux, CUDA 13+, SM75 TP3)",
         [](common_params &, int) { /* preset only */ }

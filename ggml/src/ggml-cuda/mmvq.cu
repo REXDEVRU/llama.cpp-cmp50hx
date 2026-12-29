@@ -434,6 +434,14 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
             case GGML_TYPE_Q4_K:
             case GGML_TYPE_Q5_K:
             case GGML_TYPE_Q6_K:
+            {
+                // A worker may opt into upstream dispatch for mixed K-quant weights.
+                static const bool upstream = [] {
+                    const char * value = std::getenv("GGML_SM75_K_MMVQ_8");
+                    return value && value[0] == '1' && value[1] == '\0';
+                }();
+                return ne11 <= (upstream ? 8 : 3);
+            }
             case GGML_TYPE_IQ4_XS:
                 return ne11 <= 3;
             default:
