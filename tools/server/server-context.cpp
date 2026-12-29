@@ -18,6 +18,7 @@
 #include "common.h"
 #include "fit.h"
 #include "llama.h"
+#include "ggml-backend.h"
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
 #include "log.h"
 #include "sampling.h"
@@ -197,7 +198,43 @@ static bool muse_flag(const char * name) {
     return flag && flag[0] == '1' && !flag[1];
 }
 
+static bool muse_stats() {
+    static const bool enabled = muse_flag("LLAMA_MUSE_STATS");
+    return enabled;
+}
+
+// Only active around the target call on the thread that submits the collectives.
+struct muse_catchup_scope {
+    using toggle_fn = int (*)(bool);
+    toggle_fn toggle = nullptr;
+
+    muse_catchup_scope(const muse_catchup_scope &) = delete;
+    muse_catchup_scope & operator=(const muse_catchup_scope &) = delete;
+
+    explicit muse_catchup_scope(bool enable) {
+        if (enable) {
+            auto reg = ggml_backend_reg_by_name("CUDA");
+            if (reg) {
+                toggle = (toggle_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_muse_catchup");
+                if (toggle) {
+                    toggle(true);
+                }
+            }
+        }
+    }
+
+    ~muse_catchup_scope() {
+        if (toggle) {
+            const int count = toggle(false);
+            if (muse_flag("LLAMA_MUSE_TIMING")) {
+                SRV_INF("DF15 catchup padded=%d\n", count);
+            }
+        }
+    }
+};
+
 struct server_batch {
+    bool catchup_pad_candidate = false;
     common_batch view; // the rendered sub-batch [off, off + n_tokens), see render()
 
     struct token {
@@ -271,6 +308,7 @@ struct server_batch {
     }
 
     void clear() {
+        catchup_pad_candidate = false;
         tokens.clear();
         embd.clear();
         view.clear();
@@ -527,6 +565,7 @@ struct server_slot {
     std::vector<uint64_t> n_accepted_per_pos;
     bool track_df7 = false;
     bool df7_shared = false;
+    bool df15_short_step = false;
     int df7_max = 7;
     df7_stats df7;
     llama_decode_io df7_tgt_start;
@@ -577,6 +616,7 @@ struct server_slot {
         n_accepted_per_pos.clear();
         df7 = {};
         df7_shared = false;
+        df15_short_step = false;
         if (track_df7) {
             df7.policy.configure(getenv("LLAMA_DF7_VERIFY"), df7_max);
         }
@@ -1216,6 +1256,7 @@ private:
     llama_context * ctx_tgt = nullptr;
 
     server_batch batch;
+    df15_catchup catchup_window;
 
     llama_model   * model_dft = nullptr;
     llama_context * ctx_dft   = nullptr;
@@ -2178,11 +2219,17 @@ private:
 
         const int64_t t_start = ggml_time_us();
 
-        slot.prompt_save(*prompt_cache);
+        const bool saved = slot.prompt_save(*prompt_cache);
 
         const auto lora = get_task_lora(task);
 
-        if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+        const bool load_ok = slot.prompt_load(*prompt_cache, task.tokens, lora);
+        if (muse_stats() && slot.track_df7 && !task.tokens.n_media()) {
+            SRV_INF("Muse cache task=%d slot=%d saved=%d load_ok=%d post_lcp=%d us=%" PRId64 "\n",
+                    task.id, slot.id, (int) saved, (int) load_ok,
+                    load_ok ? (int) slot.prompt.tokens.get_common_prefix(task.tokens) : -1, ggml_time_us() - t_start);
+        }
+        if (!load_ok) {
             slot.prompt_clear();
 
             // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
@@ -3425,6 +3472,17 @@ private:
                         }
                     }
 
+                    // Inspect token counts only. Matching a busy slot does not imply it can be reused.
+                    if (muse_stats() && slot->track_df7 && !task.tokens.n_media()) {
+                        for (const auto & other : slots) {
+                            if (!other.prompt.tokens.n_media()) {
+                                SRV_INF("Muse candidate task=%d chosen=%d slot=%d busy=%d lcp=%d update=%d\n",
+                                        id_task, slot->id, other.id, (int) other.is_processing(),
+                                        (int) other.prompt.tokens.get_common_prefix(task.tokens), (int) plan.update_cache);
+                            }
+                        }
+                    }
+
                     // the task is not deferred past this point
                     if (plan.update_cache && prompt_cache) {
                         update_prompt_cache(*slot, task);
@@ -4397,7 +4455,11 @@ private:
 
         // The entire decode block is already in the batch. Limit only the other slot's new text rows.
         static const bool sched = muse_flag("GGML_SM75_MUSE_SCHED");
+        static const bool pace = muse_flag("GGML_SM75_MUSE_PACE");
         static const bool trace_sched = muse_flag("LLAMA_MUSE_TIMING");
+        static const bool catchup = muse_flag("GGML_SM75_MUSE_CATCHUP");
+        // Only a full mixed admission below can carry state into the next batch.
+        auto recent = std::exchange(catchup_window, {});
         const server_slot * gen = nullptr;
         if (sched && slots.size() == 2 && generating.size() == 1 && batch.size() > 0 && batch.size() <= 16 &&
                 n_batch == 2048 && n_ubatch == 768 && ctx_dft && llama_n_ubatch(ctx_dft) == 256 &&
@@ -4467,6 +4529,23 @@ private:
                     const bool sliced = gen && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
                             slot.can_split() && df15_schedule::independent(slot);
 
+                    const bool track = catchup && sliced && batch.size() == 16 && gen->spec_draft.size() == 15 &&
+                            gen->spec_i_batch.size() == 16 && slot.i_batch < 0 && !slot.spec_is_replay &&
+                            !slot.task->params.return_progress;
+                    if (track && slot.state == SLOT_STATE_STARTED) {
+                        recent = {};
+                    }
+                    if (track && slot.state == SLOT_STATE_PROCESSING_PROMPT &&
+                            recent.due(gen->task->id, slot.task->id, slot.prompt.n_tokens(),
+                                slot.task->n_tokens() - slot.prompt.n_tokens(), gen->stats.n_gen)) {
+                        if (trace_sched) {
+                            SLT_INF(slot, "DF15 catchup gen=%d generated=%lld pos=%d decode=16\n",
+                                    gen->id, (long long) gen->stats.n_gen, slot.prompt.n_tokens());
+                        }
+                        batch.catchup_pad_candidate = gen->id == 0;
+                        return; // The complete decode block is already in the batch.
+                    }
+
                     // used to determine the number of tokens added to the batch for the current slot
                     const auto n_tokens_prev = batch.size();
 
@@ -4494,6 +4573,9 @@ private:
 
                         // keep track how many tokens we can reuse from the previous state
                         int n_past = 0;
+                        int raw_lcp = 0;
+                        int before_reuse = 0;
+                        bool restored = false;
 
                         // empty prompt passed -> release the slot and send empty response
                         if (input_tokens.empty()) {
@@ -4563,6 +4645,7 @@ private:
                             if (slot.task->params.cache_prompt && !slot.task->is_stateless() && !is_enc_dec) {
                                 // reuse any previously computed tokens that are common with the new prompt
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
+                                raw_lcp = n_past;
 
                                 // the children start from the shared prefix, do not go past it
                                 if (slot.task->n_tokens_shared > 0) {
@@ -4651,6 +4734,7 @@ private:
 
                             // number of cached tokens shared with the new prompt, before any checkpoint is restored
                             const int n_prefix = n_past;
+                            before_reuse = n_past;
 
                             // ref: https://github.com/ggml-org/llama.cpp/pull/24110
                             const bool has_new_tokens = (n_past < slot.task->n_tokens());
@@ -4720,6 +4804,7 @@ private:
                                         SLT_WRN(slot, "%s", "failed to load context checkpoint restored from a slot file\n");
                                         reuse = {};
                                     } else {
+                                        restored = true;
                                         // restore the draft's speculative state
                                         common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
 
@@ -4757,6 +4842,11 @@ private:
                             SLT_WRN(slot, "n_past was set to %d\n", n_past);
                         }
 
+                        if (muse_stats() && slot.track_df7) {
+                            SLT_INF(slot, "Muse reuse cache=%d stateless=%d total=%d lcp=%d eligible=%d restored=%d kept=%d\n",
+                                    (int) slot.task->params.cache_prompt, (int) slot.task->is_stateless(),
+                                    (int) slot.task->n_tokens(), raw_lcp, before_reuse, (int) restored, n_past);
+                        }
                         slot.stats.n_prompt_cached    = n_past;
                         slot.stats.n_prompt_processed = 0;
 
@@ -4908,7 +4998,7 @@ private:
                     // add prompt tokens for processing in the current batch
                     const int32_t limit = sliced ? n_tokens_prev + df15_schedule::prompt_rows(
                             slot.prompt.n_tokens(), gen->prompt.n_tokens(), slot.task->n_tokens() - slot.prompt.n_tokens(),
-                            gen->id, n_tokens_prev) : n_batch;
+                            gen->id, n_tokens_prev, pace && gen->df15_short_step) : n_batch;
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < limit) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
@@ -4984,6 +5074,11 @@ private:
 
                     // the number of tokens added to the batch for the current slot
                     const auto n_tokens_cur = batch.size() - n_tokens_prev;
+                    if (track && batch.size() == limit && !has_mtmd && slot.task->n_tokens() - slot.prompt.n_tokens() > 772) {
+                        recent.admit(gen->task->id, slot.task->id, slot.prompt.n_tokens(),
+                                n_tokens_cur - (gen->id == 0 ? n_tokens_prev : 0), gen->stats.n_gen);
+                        catchup_window = recent;
+                    }
                     if (sliced && trace_sched) {
                         SLT_INF(slot, "DF15 sched gen=%d generated=%lld prompt=%d decode=%d limit=%d\n",
                                 gen->id, (long long) gen->stats.n_gen, (int) n_tokens_cur,
@@ -5236,21 +5331,28 @@ private:
         static const bool timing = muse_flag("LLAMA_MUSE_TIMING");
         // Compact logits belong to the entire decode, never to an individual
         // subset of rows. Recheck ownership after scheduling and on retries.
+        const auto complete_slot = [&](server_slot & slot) {
+            const int rows = batch.view.size();
+            if (off != 0 || rows != batch.size() || rows < 2 || rows > 16 ||
+                    slot.state != SLOT_STATE_GENERATING || !slot.smpl || !slot.can_speculate() ||
+                    slot.spec_i_batch.size() != size_t(rows) || slot.spec_draft.size() + 1 != size_t(rows)) {
+                return false;
+            }
+            for (int j = 0; j < rows; ++j) {
+                if (slot.spec_i_batch[j] != j || batch.tokens[j].id_slot != slot.id ||
+                        batch.view.tokens[j].seq_id != slot.id || !batch.view.tokens[j].output) {
+                    return false;
+                }
+            }
+            return true;
+        };
         server_slot * owner = slots.size() == 1 && slots[0].df7.start ? &slots[0] : nullptr;
         if (slots.size() == 2 && (solo || pair || timing)) {
-            const int rows = batch.view.size();
             for (auto & slot : slots) {
                 if (!slot.df7.start) {
                     continue;
                 }
-                bool complete = off == 0 && rows == batch.size() && rows >= 2 && rows <= 16 &&
-                        slot.state == SLOT_STATE_GENERATING && slot.smpl && slot.can_speculate() &&
-                        slot.spec_i_batch.size() == size_t(rows) && slot.spec_draft.size() + 1 == size_t(rows);
-                for (int j = 0; complete && j < rows; ++j) {
-                    complete = slot.spec_i_batch[j] == j && batch.tokens[j].id_slot == slot.id &&
-                            batch.view.tokens[j].seq_id == slot.id && batch.view.tokens[j].output;
-                }
-                if (complete) {
+                if (complete_slot(slot)) {
                     owner = &slot;
                 } else {
                     slot.df7_shared = true; // context I/O counters cannot be attributed per slot
@@ -5258,30 +5360,92 @@ private:
             }
         }
         df7_stats * phase = owner ? &owner->df7 : nullptr;
+        static const bool grammar = muse_flag("GGML_SM75_MUSE_GRAMMAR");
+        bool needs_retry = false;
+        const auto width = [&](server_slot & slot, int rows) {
+            const int k = common_sampler_df7_top_k(slot.smpl.get(), rows);
+            if (k || !grammar || slot.df7_max != 15 || !slot.track_df7) {
+                return k;
+            }
+            if (slots.size() == 1 && !complete_slot(slot)) {
+                return 0;
+            }
+            const int retry_k = common_sampler_df15_grammar_top_k(slot.smpl.get(), rows);
+            needs_retry |= retry_k > 0;
+            return retry_k;
+        };
         if (owner && (slots.size() == 1 || solo) && gpu_top_k && has_output && !owner->spec_is_replay &&
                 owner->spec_draft_q.empty() && common_speculative_get_synth_probs(spec.get()).empty()) {
-            const int k = common_sampler_df7_top_k(owner->smpl.get(), batch.view.size());
-            llama_df7_set_top_k(ctx_tgt, k);
+            const int k = width(*owner, batch.view.size());
+            if (needs_retry) {
+                llama_df15_set_grammar_top_k(ctx_tgt, k, false);
+            } else {
+                llama_df7_set_top_k(ctx_tgt, k);
+            }
         }
         int pair_k = 0;
         if (pair && gpu_top_k && !owner && has_output && slots.size() == 2 && spec &&
                 common_speculative_get_synth_probs(spec.get()).empty()) {
-            pair_k = df15_pair_top_k(slots, batch, off, [](server_slot & slot) {
+            pair_k = df15_pair_top_k(slots, batch, off, [&width](server_slot & slot) {
                 if (!slot.df7.start || slot.state != SLOT_STATE_GENERATING || !slot.smpl ||
                         !slot.can_speculate() || slot.spec_is_replay || !slot.spec_draft_q.empty()) {
                     return 0;
                 }
-                return common_sampler_df7_top_k(slot.smpl.get(), 16);
+                return width(slot, 16);
             });
-            if (pair_k) {
+            if (pair_k && needs_retry) {
+                llama_df15_set_grammar_top_k(ctx_tgt, pair_k, true);
+            } else if (pair_k) {
                 llama_df7_set_pair_top_k(ctx_tgt, pair_k);
             }
         }
-        const bool time_pair = timing && pair_k > 0;
-        const uint64_t before_bytes = time_pair ? llama_get_decode_io(ctx_tgt).logits_out : 0;
-        const int64_t t_verify = phase || time_pair ? ggml_time_us() : 0;
+        static const bool mixed = muse_flag("GGML_SM75_MUSE_MIXED");
+        int mixed_k = 0;
+        bool mixed_batch = false;
+        if ((mixed || timing) && gpu_top_k && !owner && !pair_k && has_output && slots.size() == 2 &&
+                batch.view.size() > 16 && !batch.has_embd() && spec && ctx_dft &&
+                muse_flag("GGML_SM75_MUSE_SCHED") && !params_base.kv_unified &&
+                llama_n_batch(ctx_tgt) == 2048 && llama_n_ubatch(ctx_tgt) == 768 &&
+                llama_n_ubatch(ctx_dft) == 256 && llama_get_causal_attn(ctx_tgt) &&
+                common_speculative_get_synth_probs(spec.get()).empty()) {
+            auto & gen = slots[slots[0].state == SLOT_STATE_GENERATING ? 0 : 1];
+            auto & prompt = slots[&gen == &slots[0] ? 1 : 0];
+            if (gen.state == SLOT_STATE_GENERATING && prompt.state == SLOT_STATE_PROCESSING_PROMPT &&
+                    gen.task && prompt.task && gen.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                    prompt.task->type == SERVER_TASK_TYPE_COMPLETION && prompt.can_split() &&
+                    df15_schedule::independent(gen) && df15_schedule::independent(prompt) &&
+                    gen.df7.start && gen.can_speculate() && gen.smpl && !gen.spec_is_replay &&
+                    gen.spec_draft_q.empty() && prompt.i_batch < 0 && !prompt.spec_is_replay &&
+                    df15_mixed_layout(gen, prompt, batch, off)) {
+                mixed_batch = true;
+                needs_retry = false;
+                mixed_k = mixed ? width(gen, 16) : 0;
+                if (mixed_k) {
+                    llama_df15_set_mixed_top_k(ctx_tgt, mixed_k, needs_retry);
+                }
+            }
+        }
+        if (muse_stats() && has_output) {
+            for (const auto & slot : slots) {
+                if (!slot.track_df7 || !slot.df7.start || !slot.smpl || slot.spec_i_batch.empty()) {
+                    continue;
+                }
+                const char * blocker = common_sampler_df7_blocker(slot.smpl.get(), (int) slot.spec_i_batch.size());
+                SLT_INF(slot, "Muse gate owner=%d paired=%d gpu=%d solo=%d pair=%d replay=%d pending=%d synth=%d sampler=%s\n",
+                        (int) (&slot == owner), pair_k, (int) gpu_top_k, (int) solo, (int) pair,
+                        (int) slot.spec_is_replay, (int) !slot.spec_draft_q.empty(),
+                        (int) (spec && !common_speculative_get_synth_probs(spec.get()).empty()),
+                        blocker ? blocker : "ok");
+            }
+        }
+        const bool time_multi = timing && (pair_k > 0 || mixed_batch);
+        const uint64_t before_bytes = time_multi ? llama_get_decode_io(ctx_tgt).logits_out : 0;
+        const int64_t t_verify = phase || time_multi ? ggml_time_us() : 0;
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
+            const muse_catchup_scope scope(batch.catchup_pad_candidate && off == 0 && batch.size() == 16 &&
+                    batch.view.size() == 16 && llama_model_n_layer(model_tgt) == 52 &&
+                    llama_model_n_embd(model_tgt) == 6656 && muse_flag("GGML_SM75_MUSE_CATCHUP_PAD"));
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
@@ -5290,9 +5454,20 @@ private:
 
         if (phase) {
             phase->verify += ggml_time_us() - t_verify;
-        } else if (time_pair && ret == 0) {
-            SRV_INF("DF15 pair k=%d verify_us=%" PRId64 " logits_bytes=%" PRIu64 "\n",
-                    pair_k, ggml_time_us() - t_verify, llama_get_decode_io(ctx_tgt).logits_out - before_bytes);
+        } else if (time_multi && ret == 0) {
+            const int64_t elapsed = ggml_time_us() - t_verify;
+            const uint64_t bytes = llama_get_decode_io(ctx_tgt).logits_out - before_bytes;
+            if (mixed_batch) {
+                size_t actual = 0;
+                llama_df7_candidates(ctx_tgt, 0, &actual);
+                const auto stats = llama_df15_get_async_stats(ctx_tgt);
+                SRV_INF("DF15 mixed k=%d actual=%zu rows=%d verify_us=%" PRId64 " logits_bytes=%" PRIu64
+                        " deferred=%d queued_us=%" PRId64 " wait_us=%" PRId64 " merge_us=%" PRId64 "\n",
+                        mixed_k, actual, (int) batch.view.size(), elapsed, bytes,
+                        (int) stats.deferred, stats.queued_us, stats.wait_us, stats.merge_us);
+            } else {
+                SRV_INF("DF15 pair k=%d verify_us=%" PRId64 " logits_bytes=%" PRIu64 "\n", pair_k, elapsed, bytes);
+            }
         }
 
         if (ret != 0) {
@@ -5500,6 +5675,7 @@ private:
             // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
             const int64_t t_now = ggml_time_us();
 
+            slot.df15_short_step = false;
             slot.stats.n_gen += 1;
 
             if (slot.stats.n_gen == 1) {
@@ -5553,6 +5729,8 @@ private:
                     ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                     (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
 
+                static const bool trace_sample = muse_flag("LLAMA_MUSE_TIMING");
+                const uint64_t before_sample = trace_sample ? llama_get_decode_io(ctx_tgt).logits_out : 0;
                 const int64_t t_sample = slot.df7.start ? ggml_time_us() : 0;
                 common_sampler_ptr smpl_save(use_ckpt_tgt ? common_sampler_clone(slot.smpl.get()) : nullptr);
 
@@ -5583,6 +5761,12 @@ private:
 
                 if (slot.df7.start) {
                     slot.df7.sample += ggml_time_us() - t_sample;
+                }
+                if (trace_sample) {
+                    const uint64_t bytes = llama_get_decode_io(ctx_tgt).logits_out - before_sample;
+                    if (bytes) {
+                        SLT_INF(slot, "DF15 retry logits_bytes=%" PRIu64 "\n", bytes);
+                    }
                 }
                 // check for partial draft acceptance
                 if (n_rollback > 0) {
@@ -5630,6 +5814,7 @@ private:
 
             const auto ids = std::move(slot.spec_draft);
 
+            slot.df15_short_step = !slot.spec_is_replay && n_draft == 15 && ids.size() <= 2;
             size_t n_accepted = ids.size() - 1;
             if (slot.spec_is_replay && n_accepted > 0) {
                 n_accepted--;

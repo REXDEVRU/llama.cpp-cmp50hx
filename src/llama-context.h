@@ -10,6 +10,7 @@
 #include "llama-moe-cache.h"
 
 #include "ggml-cpp.h"
+#include "ggml-meta-replica.h"
 #include "ggml-opt.h"
 
 #include <array>
@@ -104,8 +105,16 @@ struct llama_context {
     float * get_embeddings_layer_inp(uint32_t lid);
 
     llama_decode_io decode_io;
+    llama_df15_async_stats df15_async_stats;
     int df7_top_k = 0;
     bool df7_pair = false;
+    bool df15_mixed_request = false;
+    bool df15_snapshot_ready = false;
+    std::unique_ptr<ggml_meta_rows, decltype(&ggml_meta_rows_free)> df15_snapshot{nullptr, ggml_meta_rows_free};
+    bool df15_grammar_request = false;
+    bool df15_grammar_ready = false;
+    uint32_t df15_rows_read = 0;
+    const float * df15_full_row(int idx);
     bool df7_walk = false;
     bool df7_ids_ready = false;
     llama_token df7_ids[30] = {};

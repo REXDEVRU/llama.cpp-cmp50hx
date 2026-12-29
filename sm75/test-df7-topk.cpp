@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <numeric>
 #include <random>
 #include <vector>
@@ -70,6 +71,15 @@ int main() {
                     return 5;
                 }
                 for (int r = 0; r < rows; ++r) {
+                    // Grammar retry uses the synchronous meta getter at a nonzero row offset.
+                    if (width == 202048 && k == 21 && (rows == 16 || rows == 32)) {
+                        std::vector<float> raw(width);
+                        const size_t bytes_row = width*sizeof(float);
+                        ggml_backend_tensor_get(src, raw.data(), r*bytes_row, bytes_row);
+                        if (std::memcmp(raw.data(), logits.data() + r*width, bytes_row) != 0) {
+                            return 8;
+                        }
+                    }
                     std::vector<ggml_topk_pair> row;
                     for (int s = 0; s < 3; ++s) {
                         auto first = out.begin() + (s*rows + r)*k;

@@ -121,7 +121,7 @@ nine-node suffix with two 6912-wide and one 6144-wide FFN shards qualifies.
 Keep down and its three-input BF16 AllReduce full-sized. A miss before
 submission falls back to attention-only overlap or the normal graph.
 Each device uses 3.375 MiB of temporary head storage from the stream pool.
-The specialized FFN kernel is limited to the validated slices.
+The older standalone FFN specialization flag is not required.
 
 Build the same test as below. On three idle GPUs run the attention test
 above and repeat with `GGML_SM75_MUSE_FFN_OVERLAP=1`. Require byte equality
@@ -168,7 +168,7 @@ Run the preceding checkpoint test with `GGML_SM75_MUSE_KV=1` as well. Run the to
 
 Keep np=2 and draft ubatch=256. Both options are off by default.
 
-* `sm75-muse-pair = 1` sets `GGML_SM75_MUSE_PAIR=1`. With LLAMA_DF7_GPU_TOP_K=1 and two complete verification blocks the backend can return shard candidates for 32 ordered rows. Both independent samplers must allow the same width. An unsupported sampler, retry, partial block, mixed prompt, tie or suppressed candidate keeps full logits for both slots. Use `sm75-muse-solo` separately for a single active request.
+* `sm75-muse-pair = 1` sets `GGML_SM75_MUSE_PAIR=1`. With LLAMA_DF7_GPU_TOP_K=1 and two complete verification blocks the backend can return shard candidates for 32 ordered rows. Both independent samplers must allow the same width. An unsupported sampler, retry, partial block, tie or suppressed candidate keeps full logits for both slots. A mixed prompt is handled separately by the opt-in mixed path. Use `sm75-muse-solo` separately for a single active request.
 * `sm75-muse-walk = 1` sets `GGML_SM75_MUSE_WALK=1`. With greedy drafting and p_min=0 the CUDA backend walks each 16-position lattice, returning 15 token IDs per sequence. Target sampling stays on the CPU. Other draft modes, reordered rows and split batches use the full lattice.
 
 Run the guards on CPU. Run CUDA tests on three idle devices after building the fork.
@@ -191,15 +191,162 @@ For a short diagnostic run only, set `LLAMA_MUSE_AUDIT=1` in the isolated worker
 
 The preset-only option `sm75-muse-sched = 1` sets `GGML_SM75_MUSE_SCHED=1` for one model worker. It is off by default. Use only with the two-slot split-KV Muse DF15 profile, continuous batching, batch 2048, target ubatch 768 and draft ubatch 256. The scheduler requires two independent text completions. It leaves prompt-only, decode-only, replay, shared prompts, media and LoRA on the existing path.
 
-Keep the decode rows first and admit prompt rows on every mixed step. The prompt budget is 640 rows below 32K tokens, 512 below 64K, 384 below 128K and 256 beyond that, using the larger of the two current token counts. Cap the base budget at 512 in the final 772 prompt rows. When slot 0 decodes, add up to 16 matching rows for the first equal split. Preserve checkpoint offsets 772 and 4 and user boundaries. No turns are reserved for decode alone. These limits are experimental and do not guarantee a wall-clock bound.
+Keep the decode rows first and admit prompt rows on every mixed step. The prompt budget is 640 rows below 32K tokens, 512 below 64K, 384 below 128K and 256 beyond that, using the larger of the two current token counts. Cap the base budget at 512 in the final 772 prompt rows. When slot 0 decodes, add up to 16 matching rows for the first equal split. Preserve checkpoint offsets 772 and 4 and user boundaries. The default scheduler reserves no turns for decode alone. These limits are experimental and do not guarantee a wall-clock bound.
 
 ```bash
 c++ -std=c++17 -O2 -Wall -Wextra -Werror sm75/test-df15-schedule.cpp -o build-sm75/bin/test-df15-schedule
 build-sm75/bin/test-df15-schedule
 ```
 
+Optional sm75-muse-catchup = 1 sets GGML_SM75_MUSE_CATCHUP=1 for the worker. Requires sm75-muse-sched. After at least four full slices totaling at least 1920 prompt rows excluding the first equal splits, allow a single decode-only turn if the first request produced fewer than four tokens per mixed step on average. Consume the window even if the request was fast. Keep the original scheduler for partial verification, prompt progress reports and the final 1428 prompt rows. No changes to sampling or KV rollback.
+
+For an isolated worker only, GGML_SM75_MUSE_CATCHUP_PAD=1 enables an experimental NCCL size match on the extra turn. Requires slot 0 decoding, catchup and the 52-layer Muse target. Keep the final layer at 16 output rows. Pad the intermediate attention and FFN reductions to match a 16+16 equal split. The added zero rows live only in temporary BF16 collective buffers. With LLAMA_MUSE_TIMING=1 check 102 padded calls per full turn. Check hashes again at the four-row prompt tail, where the normal graph uses different shapes.
+
+Compare two pairs with only this preset changed. With LLAMA_MUSE_TIMING=1 check DF15 catchup between DF15 sched lines, total prompt rows, first-stream output during the second prefill, SSE gaps, both finish times, checkpoint positions, acceptance and first differing prefix. A new decode shape can change the output. Do not infer bit equality from matching prompt boundaries.
+
 The independent preset `sm75-muse-640 = 1` sets `GGML_SM75_MUSE_640=1` for the worker. It extends the existing Q8 input sharing, output projection, mirrored upload and post-NCCL normalization paths to 640 rows. Each path still requires its own flag and constraints. The option applies to any eligible 640-row input in this worker, including prompt tails. It does not change batch boundaries. The projection uses 260 whole tiles on 56 SMs (260/280 occupancy by wave), preserving the original unsplit K order.
 
 Repeat the Q8 and normalization tests above with GGML_SM75_MUSE_640=0 and 1 while leaving all four paths enabled. Compare Q8 output bytes and require both normalization runs to pass, including the 639 and 641 fallbacks. With LLAMA_MUSE_TIMING=1 check for one-time "Muse 640 dispatch" lines for each path. Compare the scheduler with the extension off and on at identical admission steps before comparing with the unscheduled worker.
 
 On an isolated worker, compare the same pair with scheduling off and on. Enable LLAMA_MUSE_TIMING=1 for the diagnostic run. Check DF15 sched lines for prompt rows, generated counts, decode rows and prompt limits. Measure first-slot inter-token gaps during overlap, second-slot first-token latency, both decode rates, total elapsed time, acceptance and free VRAM. Check cache hits, cancellation, slot reuse, reversed order, mixed logprobs and checkpoints. Verify tokens and acceptance at identical batch boundaries. If boundaries change, compare against a replay with those same boundaries before attributing any output difference to scheduling. Do not enable by default without a real two-client run.
+
+## Muse FFN and mixed-step pacing
+
+Both worker presets default to off. They can be tested independently.
+
+* `sm75-muse-ffn = 1` sets `GGML_SM75_MUSE_FFN=1`. Specialize an already fused dense Q8_0 SwiGLU with K=6656, M=6144 or 6912 and N=512 or 768. N=640 also requires `sm75-muse-640 = 1`. Keep the original MMQ fusion decision, quantizer, K traversal and activation. Require SM75 with 56 SMs and a native SM75 build. Each CTA writes 64 by 128 outputs.
+* `sm75-muse-pace = 1` sets `GGML_SM75_MUSE_PACE=1`. Within the two-slot scheduler only, reduce a 640-row prompt slice to 512 after a full DF15 step returned one or two tokens. Apply only on another full 16-row verification block and only if the normal slice would stop short of the 772-row checkpoint. Recompute the hint on each verification. A replay, normal single-token sampling or a slot reset clears it. This changes batch shapes and can change floating-point results.
+
+Run test-df15-schedule as above. With idle GPUs and b set to the absolute staged bin directory, check FFN output bytes in two processes.
+
+```bash
+set -eo pipefail
+c++ -O2 -std=c++17 -Iggml/include sm75/test-muse-ffn.cpp -L"$b" -lggml -lggml-base -Wl,-rpath,"$b" -o ./test-muse-ffn
+for flag in 0 1; do
+    GGML_SM75_MUSE_640=1 GGML_SM75_MUSE_FFN="$flag" LLAMA_MUSE_TIMING=1 ./test-muse-ffn 2>"ffn-$flag.log" | sha256sum > "ffn-$flag.sha"
+done
+cmp ffn-0.sha ffn-1.sha
+grep 'Muse FFN rows=' ffn-1.log
+```
+
+Check six dispatch shapes only with the flag enabled, no dispatch on 639, 641 or 32 columns. On the isolated two-slot worker, compare the installed scheduler with FFN off and on at identical admission steps. Require equal response digests, acceptance and sampler traces for this comparison. Then compare pacing with the faster correct kernel selection. Report first-slot tokens between prompt admission and completion per second of overlap, longest SSE gap, second-slot prompt throughput, first text latency and pair duration. Separate differences due to changed scheduling from those under identical shapes.
+
+## Muse long-context prefill and cache diagnostics
+
+The default-off worker preset `sm75-muse-small = 1` sets `GGML_SM75_MUSE_SMALL=1`.
+It extends the separately enabled Q8 grouping, projection, TP3 upload and post-NCCL norm to
+256 and 384 rows. It does not change scheduling or the experimental fused FFN. The projection
+uses full tiles (104/112 and 156/168 by wave on 56 SMs). For this draft the output
+projection input widths differ from the target and the draft has no TP3 collectives.
+
+Run the Q8 and norm tests above in fresh processes, with the four paths and 640 enabled,
+toggling only SMALL. Require identical Q8 bytes and successful TP3 comparisons for 256/384
+and adjacent fallbacks. Set `LLAMA_MUSE_STATS=1` for a diagnostic run on a private worker.
+It records LCP on selection and after cache handling, effective reuse, sampler blockers,
+physical target ubatch sizes and compact logits decisions. The cache load result also
+includes successful no-ops. The first sampler blocker does not enumerate every restriction.
+Counts for other slots describe prefix similarity only. No sampler constraint is relaxed.
+
+Compare identical admission points and cache sizes with a warm prefix above 131072 tokens.
+Check both response hashes, acceptance, prefill, mixed decode, maximum streaming silence and
+wall time. Exclude runs with different batch sequences from fixed-order comparisons.
+
+## Muse DF15 grammar retry
+
+Keep the worker-only preset `sm75-muse-grammar` off until the CUDA checks pass.
+Setting it to 1 enables `GGML_SM75_MUSE_GRAMMAR=1` for eligible Muse verification
+with GPU top-k enabled. The ordinary first choice still consumes RNG. If the
+grammar rejects it, the sampler reads one full output row, applies the grammar
+to the full vocabulary, and runs its existing second draw. A grammar-first call
+uses the full row immediately. The fallback reads the synchronized graph output
+only during sampling of that decode. No persistent GPU scratch is allocated.
+
+The single- and two-slot routes require complete supported batches. Keep full
+logits on unsupported layouts, shared compute, ties, suppression in the prefix,
+lazy grammar, llguidance, logprobs, penalties, forced reasoning, replay or
+unsupported sampler chains. `LLAMA_MUSE_STATS=1` reports each newly fetched row.
+The pair verify counter precedes sampling, so include the later grammar restore
+bytes separately in pair totals. The normal solo decode I/O counter includes
+row reads. Disable the preset or omit it to keep the original policy.
+
+CPU tests on Linux use the real Muse template and vocabulary with synthetic
+scores. Context accessors in the sampler test are interposed by its executable.
+The row test runs the actual accessor with a fixture and three CPU shards.
+Set b to the absolute staged bin directory and MUSE_GGUF to the target GGUF.
+
+```bash
+export CUDA_VISIBLE_DEVICES=""
+c++ -std=c++17 -O1 -rdynamic -Icommon -Iinclude -Isrc -Iggml/include -Ivendor \
+    sm75/test-df15-grammar.cpp -L"$b" -Wl,-rpath,"$b" -lllama-common -lllama -lggml-base -o /tmp/test-df15-grammar
+/tmp/test-df15-grammar "$MUSE_GGUF"
+python3 -B sm75/test-df15-rows.py "$b"
+```
+
+With idle GPUs and CUDA visible in a fresh shell, run test-df7-topk and compare
+one and two active Muse slots against the flag-off baseline with identical
+admission, fixed template date, seeds and tool/schema requests. Require an
+observed compact result and an actual rejection, matching response hashes,
+accepted/drafted counts and subsequent samples. Check slot recycling, KV
+rollback, graph replay, transfer bytes including retries, prefill and generation.
+Do not infer a throughput gain from the CPU tests.
+
+## Muse mixed verification and prefill
+
+Leave the worker-only preset `sm75-muse-mixed = 1` off until validated on the deployment.
+It sets GGML_SM75_MUSE_MIXED=1. Use with the existing Muse DF15 scheduler, GPU top-k,
+two independent text slots and split KV. Grammar also requires sm75-muse-grammar.
+A complete 16-output verification prefix may precede an unfinished prompt with
+no outputs. Either slot can generate. Keep raw logits on final prompt output,
+replay, unsupported sampling, reordered outputs, a split verification prefix
+or any unsupported placement. No change to scheduling or RNG.
+
+For grammar retry, three reusable native buffers preserve the first graph's
+F32 output before a prompt-only graph can recycle it. The total payload is
+16 x 202048 x 4 bytes across the devices, allocated on first use. Same-device
+copies share the top-k synchronization. Synchronous plain sampling skips this snapshot.
+
+From the tree root, set b to an absolute staged bin directory.
+
+~~~sh
+c++ -std=c++17 -O1 -fsanitize=undefined -fno-sanitize-recover=all sm75/test-df15-pair.cpp -o /tmp/test-df15-pair
+/tmp/test-df15-pair
+CUDA_VISIBLE_DEVICES="" python3 -B sm75/test-df15-rows.py "$b"
+~~~
+
+With all three GPUs available, run python3 -B sm75/test-df15-rows.py "$b" --cuda.
+On an isolated worker, use LLAMA_MUSE_AUDIT=1 and verbosity 4 for a short
+comparison of the compact prefix and saved rows against raw logits. Require
+DF15 audit mixed rows=16 PASS and exercise rejection after a prompt-only graph.
+Disable audit for measurements. Set LLAMA_MUSE_TIMING=1 in both runs. DF15 mixed
+reports the requested and actual k (zero for fallback), total input rows,
+host verify time including the prompt tail and bytes before sampling.
+Add DF15 retry bytes for on-demand row reads. Compare both long responses,
+acceptance, admission, schedule, inter-chunk silence, free memory and prefill.
+Repeat functional checks with slots reversed, cancellation, reuse and KV rollback.
+Omit the mixed preset to disable independently of solo, pair and grammar.
+
+## Deferred top-k for Muse mixed batches
+
+The worker-only preset sm75-muse-async = 1 sets GGML_SM75_MUSE_ASYNC=1.
+It defaults to off and requires the mixed path above plus a prompt-only
+ubatch after the 16 outputs. Keep it off in production until measured.
+
+Three reusable physical CUDA events follow the compact D2H copies to pinned
+memory (8064 bytes at k=20). Always snapshot the logits, even without grammar.
+Submit the remaining prompt graph before waiting for those events. The CPU
+merge is identical to synchronous top-k. Ties or suppressed tokens recover
+the full matrix from the snapshot. Grammar can still request individual rows.
+Missing capabilities retain the synchronous path. A failed tail drains its
+pending events. The normal target synchronization before sampling still applies.
+
+Use the same rows test above. The CPU fixture simulates deferred publication.
+The --cuda variant requires real TP3, tests rejection of premature reads,
+queues an overwrite, and exercises event reuse after an aborted job.
+In an isolated short audit require DF15 audit async rows=16 compact=1 PASS,
+no FAIL and a successful grammar retry. Disable audit for timing.
+Compare the same two long prompts with mixed off, synchronous mixed and
+deferred mixed. Keep both slot orders, hashes, acceptance and schedule under
+review. LLAMA_MUSE_TIMING=1 appends deferred, queued_us (submission to wait),
+wait_us (residual event wait) and merge_us (including any full recovery).
+These are host intervals. Measure the actual D2H-to-H2D gap on a separate
+CUDA trace. Check both prefill and generation before enabling this preset.

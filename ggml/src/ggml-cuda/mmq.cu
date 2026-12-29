@@ -67,13 +67,17 @@ static __global__ __launch_bounds__(256) void muse_q8_ffn(
 }
 
 static bool try_muse_q8_ffn(const mmq_args & a, cudaStream_t stream, bool slice) {
-    if (!slice || !a.fusion.gate || a.fusion.glu_op != GGML_GLU_OP_SWIGLU ||
+    static const bool enabled = [] {
+        const char * value = getenv("GGML_SM75_MUSE_FFN");
+        return value && strcmp(value, "1") == 0;
+    }();
+    if ((!enabled && !slice) || !a.fusion.gate || a.fusion.glu_op != GGML_GLU_OP_SWIGLU ||
             a.fusion.x_scale || a.fusion.gate_scale || a.y_scale || a.ids_dst ||
             a.type_x != GGML_TYPE_Q8_0 || a.type_dst != GGML_TYPE_F32 || a.J_best != 128 ||
             a.ncols_x != 6656 || a.stride_row_x != 6656 / QK8_0 ||
             (a.nrows_x != 6912 && a.nrows_x != 6144) || a.nrows_dst != a.nrows_x ||
             a.nchannels_x != 1 || a.nchannels_y != 1 || a.nsamples_x != 1 || a.nsamples_y != 1 ||
-            a.ncols_y != a.ncols_dst || a.ntj * 128 != a.ncols_dst) {
+            a.ncols_y != a.ncols_dst || (!slice && !ggml_cuda_muse_rows(a.ncols_dst)) || a.ntj * 128 != a.ncols_dst) {
         return false;
     }
     const auto & dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
@@ -89,6 +93,18 @@ static bool try_muse_q8_ffn(const mmq_args & a, cudaStream_t stream, bool slice)
     CUDA_SET_SHARED_MEMORY_LIMIT(muse_q8_ffn, bytes);
     muse_q8_ffn<<<dim3(a.ntj, a.nrows_x/64), dim3(32, 8), bytes, stream>>>(
         a.x, (const char *) a.fusion.gate, a.y, (float *) a.dst, a.nrows_x, a.ncols_dst);
+    static const bool timing = [] {
+        const char * value = getenv("LLAMA_MUSE_TIMING");
+        return value && strcmp(value, "1") == 0;
+    }();
+    if (timing && !slice) {
+        static thread_local bool seen[2][3] = {};
+        bool & logged = seen[a.nrows_x == 6912][a.ncols_dst/128 - 4];
+        if (!logged) {
+            fprintf(stderr, "Muse FFN rows=%d cols=%d\n", (int) a.nrows_x, (int) a.ncols_dst);
+            logged = true;
+        }
+    }
     return true;
 }
 
@@ -99,7 +115,7 @@ static bool try_muse_q8_proj(const mmq_args & a, cudaStream_t stream, bool slice
     }();
     if (!enabled || a.type_x != GGML_TYPE_Q8_0 || a.type_dst != GGML_TYPE_F32 || a.J_best != 128 ||
             a.nrows_x != 6656 || a.nrows_dst != 6656 || a.nchannels_y != 1 || a.nsamples_y != 1 ||
-            (!slice && !ggml_cuda_muse_rows(a.ncols_dst)) || a.ncols_y != a.ncols_dst || a.ntj * 128 != a.ncols_dst ||
+            (!slice && !ggml_cuda_muse_target_rows(a.ncols_dst)) || a.ncols_y != a.ncols_dst || a.ntj * 128 != a.ncols_dst ||
             (a.ncols_x != 2048 && a.ncols_x != 6144 && a.ncols_x != 6912) ||
             a.stride_row_x != a.ncols_x / QK8_0) {
         return false;
@@ -118,6 +134,7 @@ static bool try_muse_q8_proj(const mmq_args & a, cudaStream_t stream, bool slice
     CUDA_SET_SHARED_MEMORY_LIMIT(muse_q8_proj, bytes);
     muse_q8_proj<<<dim3(a.ntj, 6656/128), dim3(32, 8), bytes, stream>>>(
         a.x, a.y, (float *) a.dst, a.ncols_x / QK8_0, a.ncols_dst);
+    ggml_cuda_muse_note_small<muse_path::proj>(a.ncols_dst);
     if (a.ncols_dst == 640) {
         static const bool logged = ggml_cuda_muse_note_640("proj");
         (void) logged;

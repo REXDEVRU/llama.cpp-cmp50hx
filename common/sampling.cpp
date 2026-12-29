@@ -132,11 +132,29 @@ struct common_sampler {
         llama_sampler_reset(chain);
     }
 
-    void set_logits(struct llama_context * ctx, int idx) {
+    void set_raw_logits(const float * logits, int size) {
+        cur.resize(size);
+        for (int i = 0; i < size; ++i) {
+            cur[i] = { i, logits[i], 0.0f };
+        }
+        cur_p = { cur.data(), cur.size(), -1, false };
+    }
+
+    void set_logits(struct llama_context * ctx, int idx, bool full = false) {
         size_t n = 0;
         if (const auto * data = llama_df7_candidates(ctx, idx, &n)) {
-            cur.assign(data, data + n);
-            cur_p = { cur.data(), n, -1, true };
+            if (full) {
+                // A grammar may leave no legal candidate in the unmasked top k.
+                // Rebuild an unsorted vocabulary in token-id order, as in the raw path.
+                const float * row = llama_df15_full_row(ctx, idx);
+                if (!row) {
+                    throw std::runtime_error("DF15 grammar retry lost its target output");
+                }
+                set_raw_logits(row, llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx))));
+            } else {
+                cur.assign(data, data + n);
+                cur_p = { cur.data(), n, -1, true };
+            }
             return;
         }
 
@@ -164,10 +182,8 @@ struct common_sampler {
         } else {
             const auto * logits = llama_get_logits_ith(ctx, idx);
             GGML_ASSERT(logits != nullptr);
-            cur.resize(n_vocab);
-            for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
-                cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
-            }
+            set_raw_logits(logits, n_vocab);
+            return;
         }
 
         cur_p = { cur.data(), cur.size(), -1, false };
@@ -611,16 +627,47 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
     }
 }
 
-int common_sampler_df7_top_k(const common_sampler * gsmpl, int rows) {
+static const char * df7_blocker(const common_sampler * gsmpl, int rows, bool grammar_retry) {
     const auto & p = gsmpl->params;
     static const auto defaults = common_params_sampling{}.samplers;
-    if (rows < 2 || rows > 16 || p.top_k < 1 || p.top_k > 127 || p.samplers != defaults ||
-            gsmpl->grmr || !common_reasoning_budget_passthrough(gsmpl->rbudget, rows) ||
-            p.n_probs || p.mirostat || p.reasoning_control || !p.logit_bias.empty() || p.ignore_eos ||
-            p.penalty_repeat != 1.0f || p.penalty_freq != 0.0f || p.penalty_present != 0.0f ||
-            p.dry_multiplier != 0.0f || p.top_n_sigma > 0.0f) {
+    if (rows < 2 || rows > 16)                          { return "rows"; }
+    if (p.top_k < 1 || p.top_k > 127)                   { return "width"; }
+    if (p.samplers != defaults)                         { return "chain"; }
+    if (gsmpl->grmr && !grammar_retry)                   { return p.grammar_lazy ? "lazy_grammar" : "grammar"; }
+    if (!common_reasoning_budget_passthrough(gsmpl->rbudget, rows)) { return "budget"; }
+    if (p.n_probs)                                      { return "logprobs"; }
+    if (p.mirostat)                                     { return "mirostat"; }
+    if (p.reasoning_control)                            { return "reasoning"; }
+    if (!p.logit_bias.empty() || p.ignore_eos)          { return "bias"; }
+    if (p.penalty_repeat != 1.0f || p.penalty_freq != 0.0f || p.penalty_present != 0.0f) {
+        return "penalty";
+    }
+    if (p.dry_multiplier != 0.0f || p.top_n_sigma > 0.0f) { return "dry_sigma"; }
+    return nullptr;
+}
+
+const char * common_sampler_df7_blocker(const common_sampler * gsmpl, int rows) {
+    return df7_blocker(gsmpl, rows, false);
+}
+
+int common_sampler_df15_grammar_top_k(const common_sampler * gsmpl, int rows) {
+    const auto & p = gsmpl->params;
+    if (!gsmpl->grmr || p.grammar_lazy || p.backend_sampling ||
+            (p.grammar.type != COMMON_GRAMMAR_TYPE_TOOL_CALLS && p.grammar.type != COMMON_GRAMMAR_TYPE_OUTPUT_FORMAT &&
+             p.grammar.type != COMMON_GRAMMAR_TYPE_USER) ||
+            common_grammar_value(p.grammar).compare(0, 11, "%llguidance") == 0 ||
+            df7_blocker(gsmpl, rows, true)) {
         return 0;
     }
+    // Keep the entire first sampling prefix even for temperature zero.
+    return p.top_k;
+}
+
+int common_sampler_df7_top_k(const common_sampler * gsmpl, int rows) {
+    if (common_sampler_df7_blocker(gsmpl, rows)) {
+        return 0;
+    }
+    const auto & p = gsmpl->params;
     // With plain greedy decoding the winner of each shard and its runner-up
     // are sufficient. Keep the runner-up to detect ties at the maximum.
     if (p.temp == 0.0f && p.dynatemp_range == 0.0f && p.typ_p == 1.0f && p.xtc_probability == 0.0f) {
@@ -650,7 +697,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
-    gsmpl->set_logits(ctx, idx);
+    gsmpl->set_logits(ctx, idx, grammar_first && grammar_should_apply(gsmpl));
 
     // Check if a backend sampler has already sampled a token in which case we
     // return that token id directly.
@@ -704,7 +751,9 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     // resampling:
     // if the token is not valid, sample again, but first apply the grammar sampler and then the sampling chain
-    gsmpl->set_logits(ctx, idx);
+    // Keep the first draw consumed. The original chain, grammar and RNG are
+    // still in the state produced by the rejected proposal.
+    gsmpl->set_logits(ctx, idx, true);
 
     llama_sampler_apply(rbudget,  &cur_p);
 

@@ -5038,11 +5038,46 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
     ).set_env(COMMON_ARG_PRESET_SM75_MUSE_DRAFT).set_preset_only());
 
     args.push_back(common_arg(
+        {"sm75-muse-catchup"}, "0|1",
+        "allow a bounded extra Muse DF15 decode after slow mixed steps (requires sm75-muse-sched)",
+        [](common_params &, int) { /* preset only */ }
+    ).set_env(COMMON_ARG_PRESET_SM75_MUSE_CATCHUP).set_preset_only());
+
+    args.push_back(common_arg(
         {"sm75-muse-sched"}, "0|1",
         "interleave prompt slices with generation in a two-slot Muse DF15 worker",
         [](common_params &, int) { /* preset only */ }
     ).set_env(COMMON_ARG_PRESET_SM75_MUSE_SCHED).set_preset_only());
 
+    args.push_back(common_arg(
+        {"sm75-muse-pace"}, "0|1",
+        "shorten the next Muse prompt slice after low DF15 acceptance",
+        [](common_params &, int) { /* preset only */ }
+    ).set_env(COMMON_ARG_PRESET_SM75_MUSE_PACE).set_preset_only());
+
+    args.push_back(common_arg(
+        {"sm75-muse-ffn"}, "0|1",
+        "specialize already fused Muse Q8_0 SwiGLU projections on SM75",
+        [](common_params &, int) { /* preset only */ }
+    ).set_env(COMMON_ARG_PRESET_SM75_MUSE_FFN).set_preset_only());
+
+    args.push_back(common_arg(
+        {"sm75-muse-grammar"}, "0|1",
+        "allow compact Muse DF15 sampling with full-row grammar retry",
+        [](common_params &, int) { /* preset only */ }
+    ).set_env(COMMON_ARG_PRESET_SM75_MUSE_GRAMMAR).set_preset_only());
+
+    args.push_back(common_arg(
+        {"sm75-muse-mixed"}, "0|1",
+        "compact Muse DF15 outputs during a second prompt prefill",
+        [](common_params &, int) { /* preset only */ }
+    ).set_env(COMMON_ARG_PRESET_SM75_MUSE_MIXED).set_preset_only());
+
+    args.push_back(common_arg(
+        {"sm75-muse-async"}, "0|1",
+        "defer Muse DF15 mixed top-k until after prompt graph submission",
+        [](common_params &, int) { /* preset only */ }
+    ).set_env(COMMON_ARG_PRESET_SM75_MUSE_ASYNC).set_preset_only());
 
     args.push_back(common_arg(
         {"sm75-muse-overlap"}, "0|1",
@@ -5055,6 +5090,13 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
         "start Muse FFN gate/up during the second attention AllReduce (requires sm75-muse-overlap)",
         [](common_params &, int) { /* preset only */ }
     ).set_env(COMMON_ARG_PRESET_SM75_MUSE_FFN_OVERLAP).set_preset_only());
+
+    args.push_back(common_arg(
+        {"sm75-muse-small"}, "0|1",
+        "allow enabled SM75 Muse prefill kernels on 256/384-row inputs",
+        [](common_params &, int) { /* preset only */ }
+    ).set_env(COMMON_ARG_PRESET_SM75_MUSE_SMALL).set_preset_only());
+
     args.push_back(common_arg(
         {"sm75-muse-640"}, "0|1",
         "allow enabled SM75 Muse prefill kernels on 640-row inputs",

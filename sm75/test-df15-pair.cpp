@@ -84,5 +84,66 @@ int main() {
             return 8;
         }
     }
+    for (int id : {0, 1}) {
+        for (int n : {1, 4, 15, 16, 17, 240, 256, 384, 512, 640, 655, 656, 752, 753}) {
+            slot gen{id, 20, {}, {}}, prompt{1-id, 0, {}, {}};
+            pair_batch batch;
+            for (int i = 0; i < 16+n; ++i) {
+                const bool output = i < 16;
+                const int owner = output ? id : 1-id;
+                if (output) {
+                    gen.spec_i_batch.push_back(i);
+                    if (i) {
+                        gen.spec_draft.push_back(i);
+                    }
+                }
+                batch.tokens.push_back({owner, owner, output, !output});
+            }
+            batch.view.tokens = batch.tokens;
+            auto check = [&](bool expected, int off = 0) {
+                ++checks;
+                return df15_mixed_layout(gen, prompt, batch, off) == expected;
+            };
+            const bool valid = n >= 16 && n <= 752;
+            if (!check(valid) || !check(false, 1)) {
+                return 9;
+            }
+            if (!valid) {
+                continue;
+            }
+            for (int i = 0; i < n+16; ++i) {
+                auto & t = batch.tokens[i];
+                auto & r = batch.view.tokens[i];
+                for (auto * value : {&t.id_slot, &r.seq_id}) {
+                    *value ^= 1;
+                    if (!check(false)) {
+                        return 10;
+                    }
+                    *value ^= 1;
+                }
+                for (auto * value : {&t.output, &t.is_prompt, &r.output}) {
+                    *value = !*value;
+                    if (!check(false)) {
+                        return 11;
+                    }
+                    *value = !*value;
+                }
+            }
+            prompt.spec_i_batch.push_back(16);
+            if (!check(false)) {
+                return 12;
+            }
+            prompt.spec_i_batch.clear();
+            std::swap(gen.spec_i_batch[1], gen.spec_i_batch[2]);
+            if (!check(false)) {
+                return 13;
+            }
+            std::swap(gen.spec_i_batch[1], gen.spec_i_batch[2]);
+            batch.view.tokens.pop_back();
+            if (!check(false)) {
+                return 14;
+            }
+        }
+    }
     printf("PASS: %d DF15 batch and sampler guards\n", checks);
 }

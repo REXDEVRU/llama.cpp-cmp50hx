@@ -34,3 +34,25 @@ int df15_pair_top_k(Slots & slots, const Batch & batch, int off, Sampler sampler
     }
     return covered == 3 ? k : 0;
 }
+
+// A mid-prompt slice has no sampler output. Require exactly one dense
+// verification prefix; the final prompt token always takes the raw path.
+template<class Slot, class Batch>
+bool df15_mixed_layout(const Slot & gen, const Slot & prompt, const Batch & batch, int off) {
+    if (off != 0 || batch.size() != batch.view.size() || batch.size() < 32 || batch.size() > 768 ||
+            gen.id == prompt.id || gen.spec_i_batch.size() != 16 || gen.spec_draft.size() != 15 ||
+            !prompt.spec_i_batch.empty() || !prompt.spec_draft.empty()) {
+        return false;
+    }
+    for (int i = 0; i < batch.size(); ++i) {
+        const bool verify = i < 16;
+        const int id = verify ? gen.id : prompt.id;
+        const auto & t = batch.tokens[i];
+        const auto & v = batch.view.tokens[i];
+        if ((verify && gen.spec_i_batch[i] != i) || t.id_slot != id || v.seq_id != id ||
+                t.is_prompt == verify || bool(t.output) != verify || bool(v.output) != verify) {
+            return false;
+        }
+    }
+    return true;
+}

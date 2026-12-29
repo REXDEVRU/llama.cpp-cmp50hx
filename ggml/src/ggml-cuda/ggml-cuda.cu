@@ -1633,6 +1633,41 @@ struct ggml_backend_cuda_comm_context {
 };
 
 #ifdef GGML_USE_NCCL
+// A mixed 16+16 block uses BF16 for the first 51 layers. At the final
+// layer get_rows selects the 16 outputs before either reduction.
+static thread_local int muse_catchup_count = -1;
+
+static int ggml_cuda_muse_catchup(bool enable) {
+    const int count = muse_catchup_count;
+    muse_catchup_count = enable ? 0 : -1;
+    return count;
+}
+
+static bool ggml_cuda_muse_pad_reduction(const ggml_backend_cuda_comm_context * comm, ggml_tensor ** x) {
+    if (muse_catchup_count < 0 || comm->world_size || comm->backends.size() != 3 ||
+            x[0]->ne[0] != 6656 || x[0]->ne[1] != 16 || !ggml_is_matrix(x[0])) {
+        return false;
+    }
+    const char * name = x[0]->name;
+    const char * layer = !strncmp(name, "attn_o_proj-", 12) ? name + 12 :
+                        !strncmp(name, "ffn_out-", 8) ? name + 8 : nullptr;
+    if (!layer || *layer < '0' || *layer > '9') {
+        return false;
+    }
+    char * end = nullptr;
+    if (strtol(layer, &end, 10) >= 51 || *end) {
+        return false;
+    }
+    for (int j = 0; j < 3; ++j) {
+        auto * ctx = (ggml_backend_cuda_context *) comm->backends[j]->context;
+        if (ggml_cuda_info().devices[ctx->device].cc != GGML_CUDA_CC_TURING ||
+                !ggml_are_same_shape(x[0], x[j]) || strcmp(name, x[j]->name)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // AllReduce via NCCL. F32 tensors are reduced as FP32 if they are small and as BF16 if they are large
 // (bandwidth-bound), then converted back to FP32. F16 and BF16 tensors are reduced in their own type.
 static bool ggml_backend_cuda_comm_allreduce_nccl(
@@ -1673,7 +1708,8 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
     // For F16/BF16 tensors and for small F32 tensors, simply reduce them in their own type.
     // The following heuristic for how "small" a tensor should be is based on RTX 4090s connected via 16x PCIe 4.0.
     const bool small = (n_ranks <= 2 && ne < 32768) || (n_ranks == 3 && ne < 131072) || (n_ranks >= 4 && ne < 262144);
-    if (type != GGML_TYPE_F32 || small) {
+    const bool pad = small && !post && ggml_cuda_muse_pad_reduction(comm_ctx, tensors);
+    if (type != GGML_TYPE_F32 || (small && !pad)) {
         for (size_t i = 0; i < n_backends; ++i) {
             if ((tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
                 ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
@@ -1690,6 +1726,10 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
         return true;
     }
 
+    const int64_t count = pad ? 2 * ne : ne;
+    if (pad) {
+        ++muse_catchup_count;
+    }
     // For large F32 tensors it's faster to compress them to BF16 for the reduction:
     to_bf16_cuda_t to_bf16 = ggml_get_to_bf16_cuda(GGML_TYPE_F32);
     to_fp32_cuda_t to_fp32 = ggml_get_to_fp32_cuda(GGML_TYPE_BF16);
@@ -1698,13 +1738,16 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
     for (size_t i = 0; i < n_backends; ++i) {
         ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
         tmp[i].pool = &cuda_ctx->pool();
-        tmp[i].alloc(ne);
+        tmp[i].alloc(count);
 
         ggml_cuda_set_device(cuda_ctx->device);
         if (tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) {
             to_bf16(tensors[i]->data, tmp[i].get(), ne, cuda_ctx->stream());
+            if (pad) {
+                CUDA_CHECK(cudaMemsetAsync(tmp[i].get() + ne, 0, ne * sizeof(nv_bfloat16), cuda_ctx->stream()));
+            }
         } else {
-            CUDA_CHECK(cudaMemsetAsync(tmp[i].get(), 0, ne * sizeof(nv_bfloat16), cuda_ctx->stream()));
+            CUDA_CHECK(cudaMemsetAsync(tmp[i].get(), 0, count * sizeof(nv_bfloat16), cuda_ctx->stream()));
         }
         CUDA_CHECK(cudaGetLastError());
     }
@@ -1712,7 +1755,7 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
     NCCL_CHECK(ncclGroupStart());
     for (size_t i = 0; i < n_backends; ++i) {
         ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
-        NCCL_CHECK(ncclAllReduce(tmp[i].get(), tmp[i].get(), ne, ncclBfloat16, ncclSum, comm_ctx->comms[i], cuda_ctx->stream()));
+        NCCL_CHECK(ncclAllReduce(tmp[i].get(), tmp[i].get(), count, ncclBfloat16, ncclSum, comm_ctx->comms[i], cuda_ctx->stream()));
     }
     NCCL_CHECK(ncclGroupEnd());
 
@@ -4410,7 +4453,7 @@ static void ggml_backend_cuda_df7_topk(ggml_backend_t backend, const ggml_tensor
 // Preserve the synchronous tensor_set contract, but queue all three copies before
 // waiting. No peer access, registration, persistent scratch or stream changes.
 static bool ggml_cuda_set_mirrored(ggml_tensor ** dsts, size_t count, const void * data, size_t size) {
-    if (count != 3 || !ggml_cuda_muse_rows(dsts[0]->ne[1]) ||
+    if (count != 3 || !ggml_cuda_muse_target_rows(dsts[0]->ne[1]) ||
             (dsts[0]->type == GGML_TYPE_F32 && dsts[0]->ne[0] != 6656)) {
         return false;
     }
@@ -4435,6 +4478,7 @@ static bool ggml_cuda_set_mirrored(ggml_tensor ** dsts, size_t count, const void
         ggml_cuda_set_device(devices[j]);
         CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
     }
+    ggml_cuda_muse_note_small<muse_path::upload>(dsts[0]->ne[1]);
     if (dsts[0]->ne[1] == 640) {
         static const bool logged = ggml_cuda_muse_note_640("upload");
         (void) logged;
@@ -4457,7 +4501,7 @@ static bool ggml_cuda_can_reduce_prefix(ggml_backend_cuda_comm_context * comm, g
         if (ggml_cuda_info().devices[ctx->device].cc != GGML_CUDA_CC_TURING ||
                 !ctx->stream_context().concurrent_events.empty() || x->type != GGML_TYPE_F32 ||
                 !ggml_is_matrix(x) || !ggml_is_contiguous(x) || x->ne[0] != 6656 ||
-                !ggml_cuda_muse_rows(x->ne[1]) || x->ne[1] != tensors[0]->ne[1] ||
+                !ggml_cuda_muse_target_rows(x->ne[1]) || x->ne[1] != tensors[0]->ne[1] ||
                 g->n_nodes <= 3 || !ggml_can_fuse(g, 0, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD })) {
             return false;
         }
@@ -4490,6 +4534,7 @@ static int ggml_cuda_comm_reduce_prefix(void * opaque, ggml_tensor ** tensors, g
     if (!ggml_backend_cuda_comm_allreduce_nccl(comm, tensors, next)) {
         return 0;
     }
+    ggml_cuda_muse_note_small<muse_path::norm>(tensors[0]->ne[1]);
     if (tensors[0]->ne[1] == 640) {
         static const bool logged = ggml_cuda_muse_note_640("norm");
         (void) logged;
@@ -4728,6 +4773,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
 #ifdef GGML_USE_NCCL
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (strcmp(name, "ggml_backend_cuda_muse_catchup") == 0 && ggml_cuda_env_flag("GGML_SM75_MUSE_CATCHUP_PAD")) {
+        return (void *) ggml_cuda_muse_catchup;
+    }
     if ((strcmp(name, "ggml_backend_comm_muse_overlap") == 0 ||
             strcmp(name, "ggml_backend_comm_muse_ffn_overlap") == 0) && ggml_cuda_env_flag("GGML_SM75_MUSE_OVERLAP") &&
             ggml_cuda_env_flag("GGML_SM75_MUSE_NORM") && getenv("GGML_SM75_MUSE_PROJ") &&

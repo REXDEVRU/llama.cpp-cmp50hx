@@ -2284,6 +2284,7 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    df15_grammar_ready = df15_snapshot_ready = false;
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -2368,6 +2369,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 int llama_context::encode(const llama_batch_ext & batch_inp) {
     auto compute_lock = lock_compute();
     df7_rows.clear();
+    df15_mixed_request = df15_snapshot_ready = false;
+    df15_grammar_request = df15_grammar_ready = false;
+    df15_rows_read = 0;
     df7_top_k = 0;
     df7_pair = df7_walk = df7_ids_ready = false;
 
@@ -2653,7 +2657,11 @@ static bool df15_audit() {
 static bool df15_match_top_k(const float * logits, int64_t vocab, int k,
                              const std::vector<llama_token_data> & candidates) {
     // The collector already rejected ties within the prefix and at the cutoff.
-    for (int i = 0; i < 32; ++i) {
+    if (k <= 0 || (candidates.size() != 16u*k && candidates.size() != 32u*k)) {
+        return false;
+    }
+    const size_t rows = candidates.size()/k;
+    for (size_t i = 0; i < rows; ++i) {
         const auto * top = candidates.data() + i*k;
         const float * row = logits + i*vocab;
         for (int j = 0; j < k; ++j) {
@@ -2709,16 +2717,9 @@ static bool df7_try_walk(ggml_backend_t backend, const ggml_tensor * t, const ll
     return fn && t->ne[1] == ubatch.n_tokens && fn(backend, t, dst);
 }
 
-static bool df7_collect(ggml_backend_t backend, ggml_tensor * tensor, int k, int rows, float * scratch,
-                        llama_decode_io & io, std::vector<llama_token_data> & result,
-                        const std::vector<llama_token> & suppress) {
+static bool df7_merge(int shards, int k, int rows, int64_t vocab, const void * scratch,
+                      std::vector<llama_token_data> & result, const std::vector<llama_token> & suppress) {
     const int stride = k + 1;
-    const size_t capacity = rows*tensor->ne[0]*sizeof(float);
-    const int shards = ggml_backend_meta_topk(backend, tensor, stride, scratch, capacity);
-    if (!shards) {
-        return false;
-    }
-    io.logits_out += shards*rows*stride*sizeof(ggml_topk_pair);
     std::vector<llama_token_data> candidates(shards*stride);
     result.reserve(k*rows);
     for (int r = 0; r < rows; ++r) {
@@ -2727,7 +2728,7 @@ static bool df7_collect(ggml_backend_t backend, ggml_tensor * tensor, int k, int
                 ggml_topk_pair pair;
                 const size_t index = (j*rows + r)*stride + c;
                 memcpy(&pair, (const char *) scratch + index*sizeof(pair), sizeof(pair));
-                if (!std::isfinite(pair.logit) || pair.id < 0 || pair.id >= tensor->ne[0]) {
+                if (!std::isfinite(pair.logit) || pair.id < 0 || pair.id >= vocab) {
                     result.clear();
                     return false;
                 }
@@ -2748,9 +2749,111 @@ static bool df7_collect(ggml_backend_t backend, ggml_tensor * tensor, int k, int
     return true;
 }
 
+static bool df7_collect(ggml_backend_t backend, ggml_tensor * tensor, int k, int rows, float * scratch,
+                        llama_decode_io & io, std::vector<llama_token_data> & result,
+                        const std::vector<llama_token> & suppress, ggml_meta_rows * snapshot) {
+    const int stride = k + 1;
+    const size_t capacity = rows*tensor->ne[0]*sizeof(float);
+    // The following ubatch can recycle the logits before sampling. Queue
+    // local shard copies on the same streams and share the top-k host fence.
+    if (snapshot && !ggml_meta_rows_save_async(snapshot, backend, tensor)) {
+        return false;
+    }
+    const int shards = ggml_backend_meta_topk(backend, tensor, stride, scratch, capacity);
+    if (!shards) {
+        if (snapshot) {
+            ggml_backend_synchronize(backend);
+        }
+        return false;
+    }
+    io.logits_out += shards*rows*stride*sizeof(ggml_topk_pair);
+    return df7_merge(shards, k, rows, tensor->ne[0], scratch, result, suppress);
+}
+
+// Scoped to one decode. In particular, drain all candidate writes on a failed
+// prompt ubatch, before the next decode can recycle any buffers.
+struct df15_pending_topk {
+    ggml_meta_rows * snapshot = nullptr;
+    ggml_backend_t audit_backend = nullptr;
+    int64_t queued_at = 0;
+    int shards = 0;
+
+    ~df15_pending_topk() {
+        if (audit_backend) {
+            // Audit queued its independent raw transfer after the events.
+            // Drain that too if the prompt tail failed.
+            ggml_backend_synchronize(audit_backend);
+        }
+        if (snapshot) {
+            ggml_meta_rows_wait(snapshot);
+        }
+    }
+
+    bool submit(ggml_meta_rows * saved, ggml_backend_t backend, ggml_tensor * src, int k, llama_decode_io & io) {
+        shards = ggml_meta_rows_topk_async(saved, backend, src, k + 1);
+        if (!shards) {
+            return false;
+        }
+        snapshot = saved;
+        queued_at = ggml_time_us();
+        io.logits_out += shards*16*(k + 1)*sizeof(ggml_topk_pair);
+        return true;
+    }
+
+    bool finish(int k, int64_t vocab, float * raw, std::vector<llama_token_data> & result,
+                const std::vector<llama_token> & suppress, llama_decode_io & io, llama_df15_async_stats & stats,
+                bool audit) {
+        const int64_t start = ggml_time_us();
+        const void * pairs = ggml_meta_rows_wait(snapshot);
+        const int64_t ready = ggml_time_us();
+        if (!pairs) {
+            return false;
+        }
+        const bool compact = df7_merge(shards, k, 16, vocab, pairs, result, suppress);
+        if (audit) {
+            // raw is an independent, synchronized read of the original graph.
+            bool match = !compact || df15_match_top_k(raw, vocab, k, result);
+            std::vector<float> check(vocab);
+            for (int i = 0; match && i < 16; ++i) {
+                match = ggml_meta_rows_get(snapshot, i, check.data(), vocab) &&
+                        !memcmp(check.data(), raw + i*vocab, vocab*sizeof(float));
+            }
+            LLAMA_LOG_INFO("DF15 audit async rows=16 compact=%d %s\n", (int) compact, match ? "PASS" : "FAIL");
+            if (!match) {
+                result.clear();
+            }
+        } else if (!compact) {
+            if (!ggml_meta_rows_restore(snapshot, raw, vocab)) {
+                return false;
+            }
+            io.logits_out += 16*vocab*sizeof(float);
+        }
+        stats.deferred = true;
+        stats.queued_us = start - queued_at;
+        stats.wait_us = ready - start;
+        stats.merge_us = ggml_time_us() - ready;
+        snapshot = nullptr;
+        return true;
+    }
+};
+
 int llama_context::decode(const llama_batch_ext & batch_inp) {
     auto compute_lock = lock_compute();
     df7_rows.clear();
+    static const bool muse_stats = [] {
+        const char * flag = std::getenv("LLAMA_MUSE_STATS");
+        return flag && std::strcmp(flag, "1") == 0;
+    }();
+    df15_async_stats = {};
+    static const bool async_mixed = [] {
+        const char * flag = std::getenv("GGML_SM75_MUSE_ASYNC");
+        return flag && std::strcmp(flag, "1") == 0;
+    }();
+    const bool mixed_request = df15_mixed_request;
+    const bool grammar_request = df15_grammar_request;
+    df15_mixed_request = df15_snapshot_ready = false;
+    df15_grammar_request = df15_grammar_ready = false;
+    df15_rows_read = 0;
     const int top_k_request = df7_top_k;
     const bool pair_request = df7_pair;
     const bool walk_request = df7_walk;
@@ -2954,6 +3057,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     int64_t n_outputs_prev = 0;
     int64_t n_tokens_prev  = 0;
+    df15_pending_topk pending;
 
     // ordering for the layer input device buffer
     llama_context * inject_src     = has_embd_row ? cparams.ctx_other : nullptr;
@@ -3012,6 +3116,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ggml_status status;
 
+        if (muse_stats && model.arch == LLM_ARCH_MUSE_GLIMMER) {
+            LLAMA_LOG_INFO("Muse target batch=%u rows=%u outputs=%d seqs=%u k=%d\n", n_tokens_all,
+                    (unsigned) ubatch.n_tokens, (int) n_outputs, (unsigned) ubatch.n_seqs_unq, top_k_request);
+        }
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 
         if (!res) {
@@ -3071,21 +3179,90 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                const bool compact = top_k_request > 0 && top_k_request <= 127 && !has_samplers &&
-                    n_outputs_prev == 0 && n_outputs == n_outputs_all && n_outputs_all == n_tokens_all &&
-                    (pair_request ? (n_outputs == 32 && ubatch.n_seqs_unq == 2) :
-                                    (n_outputs <= 16 && ubatch.n_seqs_unq == 1)) &&
+                // Only borrow a graph output on a private target scheduler. The
+                // draft runs before sampling and must never alias this storage.
+                const auto can_retry = [&]() {
+                    if (model.arch != LLM_ARCH_MUSE_GLIMMER || model.split_mode() != LLAMA_SPLIT_MODE_TENSOR ||
+                            compute_share || sched_child || !ctx_children.empty() || cparams.pipeline_parallel ||
+                            gf_res_prev_active != res || !(t_logits->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+                            t_logits->type != GGML_TYPE_F32 || !ggml_is_matrix(t_logits) || !ggml_is_contiguous(t_logits) ||
+                            ubatch.n_tokens != n_tokens_all || n_tokens_all > 32 || n_tokens_all < 2) {
+                        return false;
+                    }
+                    const auto & ids = balloc->get_out_ids();
+                    if (ids.size() != n_tokens_all) {
+                        return false;
+                    }
+                    for (uint32_t i = 0; i < n_tokens_all; ++i) {
+                        if (ids[i] != (int32_t) i) {
+                            return false;
+                        }
+                    }
+                    return true;
+                };
+                const auto mixed_layout = [&]() {
+                    // One complete verification prefix and a prompt with NO
+                    // outputs. In slot order 0/1 the first ubatch includes
+                    // 16 prompt rows. In order 1/0 it contains only decode.
+                    if (model.arch != LLM_ARCH_MUSE_GLIMMER || model.split_mode() != LLAMA_SPLIT_MODE_TENSOR ||
+                            cparams.kv_unified || cparams.n_seq_max != 2 || !cparams.causal_attn ||
+                            cparams.pipeline_parallel || compute_share || sched_child || !ctx_children.empty() ||
+                            n_outputs != 16 || n_tokens_all <= 16 || n_tokens_all > 768 || n_tokens_prev ||
+                            ubatch.n_seqs_unq < 1 || ubatch.n_seqs_unq > 2 || ubatch.n_tokens != 16*ubatch.n_seqs_unq ||
+                            !ubatch.data || ubatch.data->batch_idxs.size() != ubatch.n_tokens) {
+                        return false;
+                    }
+                    const auto & ids = balloc->get_out_ids();
+                    if (ids.size() != 16) {
+                        return false;
+                    }
+                    for (int i = 0; i < 16; ++i) {
+                        if (ids[i] != i || ubatch.data->batch_idxs[i] != i || !ubatch.output[i]) {
+                            return false;
+                        }
+                    }
+                    return true;
+                };
+                const bool eligible = top_k_request > 0 && top_k_request <= 127 && !has_samplers &&
+                    n_outputs_prev == 0 && n_outputs == n_outputs_all &&
+                    (mixed_request ? mixed_layout() :
+                        ((!grammar_request || can_retry()) && n_outputs_all == n_tokens_all &&
+                         (pair_request ? (n_outputs == 32 && ubatch.n_seqs_unq == 2) :
+                                         (n_outputs <= 16 && ubatch.n_seqs_unq == 1)))) &&
                     t_logits->ne[0] == n_vocab && t_logits->ne[1] == n_outputs &&
-                    std::is_sorted(balloc->get_out_ids().begin(), balloc->get_out_ids().end()) &&
-                    df7_collect(backend_res, t_logits, top_k_request, n_outputs, logits_out, decode_io, df7_rows, vocab.get_suppress_tokens());
+                    std::is_sorted(balloc->get_out_ids().begin(), balloc->get_out_ids().end());
+                const bool defer = eligible && mixed_request && async_mixed && ubatch.n_tokens < n_tokens_all;
+                if ((defer || (eligible && mixed_request && grammar_request)) && !df15_snapshot) {
+                    df15_snapshot.reset(ggml_meta_rows_new());
+                }
+                const bool deferred = defer && pending.submit(df15_snapshot.get(), backend_res, t_logits, top_k_request, decode_io);
+                const bool compact = eligible && !deferred &&
+                    df7_collect(backend_res, t_logits, top_k_request, n_outputs, logits_out, decode_io, df7_rows, vocab.get_suppress_tokens(),
+                                mixed_request && grammar_request ? df15_snapshot.get() : nullptr);
                 df7_width = compact ? top_k_request : 0;
-                if (!compact || (pair_request && df15_audit())) {
+                if (muse_stats && model.arch == LLM_ARCH_MUSE_GLIMMER) {
+                    LLAMA_LOG_INFO("Muse logits rows=%d k=%d compact=%d backend_sampler=%d deferred=%d\n",
+                            (int) n_outputs, top_k_request, (int) compact, (int) has_samplers, (int) deferred);
+                }
+                if ((!deferred && !compact) || ((pair_request || mixed_request) && df15_audit())) {
                     decode_io.logits_out += n_outputs*n_vocab*sizeof(float);
+                    if (deferred) {
+                        pending.audit_backend = backend_res;
+                    }
                     ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
                     if (compact) {
                         ggml_backend_synchronize(backend_res);
-                        const bool match = df15_match_top_k(logits_out, n_vocab, df7_width, df7_rows);
-                        LLAMA_LOG_INFO("DF15 audit pair rows=32 %s\n", match ? "PASS" : "FAIL");
+                        bool match = df7_rows.size() == size_t(n_outputs)*df7_width &&
+                                df15_match_top_k(logits_out, n_vocab, df7_width, df7_rows);
+                        if (match && mixed_request && grammar_request) {
+                            std::vector<float> check(n_vocab);
+                            for (int i = 0; match && i < 16; ++i) {
+                                match = ggml_meta_rows_get(df15_snapshot.get(), i, check.data(), n_vocab) &&
+                                        !memcmp(check.data(), logits_out + i*n_vocab, n_vocab*sizeof(float));
+                            }
+                        }
+                        LLAMA_LOG_INFO("DF15 audit %s rows=%d %s\n", mixed_request ? "mixed" : "pair",
+                                (int) n_outputs, match ? "PASS" : "FAIL");
                         if (!match) {
                             df7_width = 0;
                             df7_rows.clear();
@@ -3295,6 +3472,23 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             }
         }
     }
+
+    if (pending.snapshot) {
+        // Only the prefix has outputs. The prompt tail has now been submitted.
+        // Audit additionally needs the raw D2H issued after the rank events.
+        if (pending.audit_backend) {
+            ggml_backend_synchronize(pending.audit_backend);
+            pending.audit_backend = nullptr;
+        }
+        if (!pending.finish(top_k_request, n_vocab, logits.data, df7_rows, vocab.get_suppress_tokens(),
+                            decode_io, df15_async_stats, df15_audit())) {
+            LLAMA_LOG_ERROR("%s: failed to recover mixed DF15 logits\n", __func__);
+            return -3;
+        }
+        df7_width = df7_rows.empty() ? 0 : top_k_request;
+    }
+    df15_grammar_ready = grammar_request && !df7_rows.empty() && df7_width > 0;
+    df15_snapshot_ready = mixed_request && df15_grammar_ready;
 
     // wait for the computation to finish (automatically done when obtaining the model output)
     //synchronize();
@@ -5415,12 +5609,80 @@ bool llama_uses_kv_rows(const llama_context * ctx) {
     return ctx->uses_kv_rows();
 }
 
+const float * llama_context::df15_full_row(int idx) {
+    // Mixed batches own a snapshot. All other retries borrow the current
+    // output only until reserve/reset. Only the sampling thread calls here.
+    if (!df15_grammar_ready || !logits.data || df7_rows.empty() ||
+            n_outputs == 0 || n_outputs > 32 || df7_width <= 0 ||
+            df7_rows.size() != size_t(n_outputs)*df7_width) {
+        return nullptr;
+    }
+    const int row = idx < 0 ? int(n_outputs) + idx : idx;
+    if (row < 0 || row >= int(n_outputs) || output_ids.size() <= size_t(row) || output_ids[row] != row) {
+        return nullptr;
+    }
+    const size_t width = model.vocab.n_tokens();
+    const auto * tensor = !df15_snapshot_ready && gf_res_prev_active ? gf_res_prev_active->get_logits() : nullptr;
+    if (logits.size < width*n_outputs || (df15_snapshot_ready ? n_outputs != 16 :
+            (!tensor || !(tensor->flags & GGML_TENSOR_FLAG_OUTPUT) || tensor->type != GGML_TYPE_F32 ||
+             tensor->ne[0] != (int64_t) width || tensor->ne[1] != n_outputs || !ggml_is_contiguous(tensor) ||
+             !ggml_is_matrix(tensor)))) {
+        return nullptr;
+    }
+    const uint32_t bit = uint32_t(1) << row;
+    float * dst = logits.data + row*width;
+    if (!(df15_rows_read & bit)) {
+        // All candidate copies are complete. Only the synchronous getter
+        // supports a nonzero offset in a vocabulary-sharded meta tensor.
+        const size_t bytes = width*sizeof(float);
+        if (df15_snapshot_ready) {
+            if (!ggml_meta_rows_get(df15_snapshot.get(), row, dst, width)) {
+                return nullptr;
+            }
+        } else {
+            ggml_backend_tensor_get(tensor, dst, row*bytes, bytes);
+        }
+        df15_rows_read |= bit;
+        decode_io.logits_out += bytes;
+        static const bool trace = [] {
+            const char * flag = std::getenv("LLAMA_MUSE_STATS");
+            return flag && std::strcmp(flag, "1") == 0;
+        }();
+        if (trace) {
+            LLAMA_LOG_INFO("Muse grammar restore row=%d bytes=%zu\n", row, bytes);
+        }
+    }
+    return dst;
+}
+
+const float * llama_df15_full_row(llama_context * ctx, int idx) {
+    return ctx->df15_full_row(idx);
+}
+
+void llama_df15_set_mixed_top_k(llama_context * ctx, int k, bool grammar) {
+    ctx->df7_top_k = k;
+    ctx->df7_pair = false;
+    ctx->df15_mixed_request = true;
+    ctx->df15_grammar_request = grammar;
+}
+
+void llama_df15_set_grammar_top_k(llama_context * ctx, int k, bool pair) {
+    ctx->df15_mixed_request = false;
+    ctx->df7_top_k = k;
+    ctx->df7_pair = pair;
+    ctx->df15_grammar_request = true;
+}
+
 void llama_df7_set_top_k(llama_context * ctx, int k) {
+    ctx->df15_mixed_request = false;
+    ctx->df15_grammar_request = false;
     ctx->df7_top_k = k;
     ctx->df7_pair = false;
 }
 
 void llama_df7_set_pair_top_k(llama_context * ctx, int k) {
+    ctx->df15_mixed_request = false;
+    ctx->df15_grammar_request = false;
     ctx->df7_top_k = k;
     ctx->df7_pair = true;
 }
@@ -5441,7 +5703,7 @@ const llama_token_data * llama_df7_candidates(llama_context * ctx, int idx, size
     if (ctx->df7_rows.empty()) {
         return nullptr;
     }
-    // All tokens are outputs in batch order. Match output_resolve_row for
+    // Output rows are a prefix in batch order. Match output_resolve_row for
     // negative indices without exposing the compact buffer as raw logits.
     GGML_ASSERT(ctx->df7_width > 0 && ctx->df7_rows.size() % ctx->df7_width == 0);
     const int rows = int(ctx->df7_rows.size()/ctx->df7_width);
@@ -5451,6 +5713,10 @@ const llama_token_data * llama_df7_candidates(llama_context * ctx, int idx, size
     }
     *count = ctx->df7_width;
     return ctx->df7_rows.data() + row*(*count);
+}
+
+llama_df15_async_stats llama_df15_get_async_stats(const llama_context * ctx) {
+    return ctx->df15_async_stats;
 }
 
 llama_decode_io llama_get_decode_io(const llama_context * ctx) {

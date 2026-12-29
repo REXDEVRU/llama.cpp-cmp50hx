@@ -41,8 +41,11 @@ int main() {
     constexpr int width = 6656;
     const char * flag = std::getenv("GGML_SM75_MUSE_640");
     const bool tiles = flag && std::strcmp(flag, "1") == 0;
-    for (int rows : {512, 768, 511, 16, 640, 639, 641}) {
-        const bool eligible = rows == 512 || rows == 768 || (tiles && rows == 640);
+    const char * small_flag = std::getenv("GGML_SM75_MUSE_SMALL");
+    const bool small = small_flag && std::strcmp(small_flag, "1") == 0;
+    for (int rows : {512, 768, 511, 16, 640, 639, 641, 256, 384, 255, 257, 383, 385, 32}) {
+        const bool eligible = rows == 512 || rows == 768 || (tiles && rows == 640) ||
+                              (small && (rows == 256 || rows == 384));
         ggml_context * ctx[3];
         ggml_tensor * x[3], * bias[3], * out[3], * weight[3];
         ggml_cgraph * graph[3];

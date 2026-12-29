@@ -1393,10 +1393,40 @@ void server_models::load(const std::string & name, const load_options & opts) {
                 inst.meta.preset.get_option(COMMON_ARG_PRESET_SM75_MUSE_DRAFT, muse_draft)) {
             set_child_env(child_env, "GGML_SM75_MUSE_DRAFT", common_arg_utils::is_truthy(muse_draft) ? "1" : "0");
         }
+        std::string muse_catchup;
+        if (opts.role != SERVER_ROLE_DOWNLOAD &&
+                inst.meta.preset.get_option(COMMON_ARG_PRESET_SM75_MUSE_CATCHUP, muse_catchup)) {
+            set_child_env(child_env, "GGML_SM75_MUSE_CATCHUP", common_arg_utils::is_truthy(muse_catchup) ? "1" : "0");
+        }
         std::string muse_sched;
         if (opts.role != SERVER_ROLE_DOWNLOAD &&
                 inst.meta.preset.get_option(COMMON_ARG_PRESET_SM75_MUSE_SCHED, muse_sched)) {
             set_child_env(child_env, "GGML_SM75_MUSE_SCHED", common_arg_utils::is_truthy(muse_sched) ? "1" : "0");
+        }
+        std::string muse_pace;
+        if (opts.role != SERVER_ROLE_DOWNLOAD &&
+                inst.meta.preset.get_option(COMMON_ARG_PRESET_SM75_MUSE_PACE, muse_pace)) {
+            set_child_env(child_env, "GGML_SM75_MUSE_PACE", common_arg_utils::is_truthy(muse_pace) ? "1" : "0");
+        }
+        std::string muse_ffn;
+        if (opts.role != SERVER_ROLE_DOWNLOAD &&
+                inst.meta.preset.get_option(COMMON_ARG_PRESET_SM75_MUSE_FFN, muse_ffn)) {
+            set_child_env(child_env, "GGML_SM75_MUSE_FFN", common_arg_utils::is_truthy(muse_ffn) ? "1" : "0");
+        }
+        std::string muse_grammar;
+        if (opts.role != SERVER_ROLE_DOWNLOAD &&
+                inst.meta.preset.get_option(COMMON_ARG_PRESET_SM75_MUSE_GRAMMAR, muse_grammar)) {
+            set_child_env(child_env, "GGML_SM75_MUSE_GRAMMAR", common_arg_utils::is_truthy(muse_grammar) ? "1" : "0");
+        }
+        std::string muse_mixed;
+        if (opts.role != SERVER_ROLE_DOWNLOAD &&
+                inst.meta.preset.get_option(COMMON_ARG_PRESET_SM75_MUSE_MIXED, muse_mixed)) {
+            set_child_env(child_env, "GGML_SM75_MUSE_MIXED", common_arg_utils::is_truthy(muse_mixed) ? "1" : "0");
+        }
+        std::string muse_async;
+        if (opts.role != SERVER_ROLE_DOWNLOAD &&
+                inst.meta.preset.get_option(COMMON_ARG_PRESET_SM75_MUSE_ASYNC, muse_async)) {
+            set_child_env(child_env, "GGML_SM75_MUSE_ASYNC", common_arg_utils::is_truthy(muse_async) ? "1" : "0");
         }
         std::string muse_overlap;
         if (opts.role != SERVER_ROLE_DOWNLOAD &&
@@ -1407,6 +1437,11 @@ void server_models::load(const std::string & name, const load_options & opts) {
         if (opts.role != SERVER_ROLE_DOWNLOAD &&
                 inst.meta.preset.get_option(COMMON_ARG_PRESET_SM75_MUSE_FFN_OVERLAP, muse_ffn_overlap)) {
             set_child_env(child_env, "GGML_SM75_MUSE_FFN_OVERLAP", common_arg_utils::is_truthy(muse_ffn_overlap) ? "1" : "0");
+        }
+        std::string muse_small;
+        if (opts.role != SERVER_ROLE_DOWNLOAD &&
+                inst.meta.preset.get_option(COMMON_ARG_PRESET_SM75_MUSE_SMALL, muse_small)) {
+            set_child_env(child_env, "GGML_SM75_MUSE_SMALL", common_arg_utils::is_truthy(muse_small) ? "1" : "0");
         }
         std::string muse_640;
         if (opts.role != SERVER_ROLE_DOWNLOAD &&

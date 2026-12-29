@@ -58,6 +58,12 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 // Returns zero when verification needs the full vocabulary.
 int common_sampler_df7_top_k(const common_sampler * gsmpl, int rows);
 
+// First reason for falling back to full logits, or nullptr if the sampler allows compact output.
+const char * common_sampler_df7_blocker(const common_sampler * gsmpl, int rows);
+
+// Only for a DF15 caller that can recover the raw row on rejection.
+int common_sampler_df15_grammar_top_k(const common_sampler * gsmpl, int rows);
+
 // extended sampling implementation:
 //
 // - set logits

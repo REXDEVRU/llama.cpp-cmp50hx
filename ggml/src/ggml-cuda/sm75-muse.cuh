@@ -18,6 +18,38 @@ inline bool ggml_cuda_muse_rows(int64_t rows) {
     return enabled;
 }
 
+// Only target projection shapes and TP3 paths opt in. In particular the
+// separate FFN experiment indexes a diagnostic array starting at 512.
+inline bool ggml_cuda_muse_target_rows(int64_t rows) {
+    if (rows != 256 && rows != 384) {
+        return ggml_cuda_muse_rows(rows);
+    }
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_SM75_MUSE_SMALL");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
+enum class muse_path { q8, proj, upload, norm };
+
+template<muse_path Path>
+inline void ggml_cuda_muse_note_small(int64_t rows) {
+    if (rows != 256 && rows != 384) {
+        return;
+    }
+    static const bool timing = [] {
+        const char * value = std::getenv("LLAMA_MUSE_STATS");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    static thread_local bool seen[2] = {};
+    if (timing && !seen[rows == 384]) {
+        constexpr const char * names[] = { "q8", "proj", "upload", "norm" };
+        std::fprintf(stderr, "Muse target dispatch %s rows=%d\n", names[(int) Path], (int) rows);
+        seen[rows == 384] = true;
+    }
+}
+
 inline bool ggml_cuda_muse_note_640(const char * path) {
     const char * timing = std::getenv("LLAMA_MUSE_TIMING");
     if (timing && std::strcmp(timing, "1") == 0) {

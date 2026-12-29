@@ -257,11 +257,25 @@ struct llama_decode_io {
 };
 LLAMA_API llama_decode_io llama_get_decode_io(const llama_context * ctx);
 
+// Last decode only. Host intervals, including full recovery in merge_us.
+struct llama_df15_async_stats {
+    int64_t queued_us = 0;
+    int64_t wait_us   = 0;
+    int64_t merge_us  = 0;
+    bool deferred     = false;
+};
+LLAMA_API llama_df15_async_stats llama_df15_get_async_stats(const llama_context * ctx);
+
 // Internal opt-in for one DF7 verification batch. A compact result replaces
 // raw logits only when the server can apply top-k before all other samplers.
 LLAMA_API void llama_df7_set_top_k(llama_context * ctx, int k);
 // Separate single-use requests. Rejected layouts retain ordinary logits or the full lattice.
 LLAMA_API void llama_df7_set_pair_top_k(llama_context * ctx, int k);
+// Request compact Muse verification only if the raw output remains readable.
+// A synchronous retry may borrow one row until the next decode or graph reset.
+LLAMA_API void llama_df15_set_grammar_top_k(llama_context * ctx, int k, bool pair);
+LLAMA_API void llama_df15_set_mixed_top_k(llama_context * ctx, int k, bool grammar);
+LLAMA_API const float * llama_df15_full_row(llama_context * ctx, int idx);
 LLAMA_API void llama_df7_request_walk(llama_context * ctx);
 LLAMA_API const llama_token * llama_df7_draft_ids(llama_context * ctx);
 LLAMA_API const llama_token_data * llama_df7_candidates(llama_context * ctx, int idx, size_t * count);
