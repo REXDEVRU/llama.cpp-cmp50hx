@@ -9,6 +9,32 @@
 #include <condition_variable>
 #include <mutex>
 
+#if defined(SYS_get_mempolicy) && defined(SYS_set_mempolicy)
+static bool ggml_cuda_nccl_tp3_masks(const int * devices, unsigned long * masks) {
+    int policy = -1;
+    unsigned long allowed = 0;
+    constexpr unsigned long bits = sizeof(allowed) * 8;
+    if (syscall(SYS_get_mempolicy, &policy, nullptr, 0UL, nullptr, 0UL) != 0 || policy != MPOL_DEFAULT ||
+        syscall(SYS_get_mempolicy, nullptr, &allowed, bits, nullptr, MPOL_F_MEMS_ALLOWED) != 0 || allowed != 3UL) {
+        return false;
+    }
+    unsigned long used = 0;
+    for (int i = 0; i < 3; ++i) {
+        int node = -1;
+        if (cudaDeviceGetAttribute(&node, cudaDevAttrHostNumaId, devices[i]) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        if (node != 0 && node != 1) {
+            return false;
+        }
+        masks[i] = 1UL << node;
+        used |= masks[i];
+    }
+    return used == allowed;
+}
+#endif
+
 // Keep the model loader's memory policy intact. Initialize each rank on a
 // temporary thread so its NCCL proxy inherits the device's host NUMA node.
 // The proxy can allocate shared memory long after ncclCommInitRank returns.
@@ -29,28 +55,12 @@ static bool ggml_cuda_nccl_local_tp3(ncclComm_t * comms, const int * devices) {
         ncclComm_t comm;
     } tasks[3] = {};
 
-    int policy = -1;
-    unsigned long allowed = 0;
-    constexpr unsigned long bits = sizeof(allowed) * 8;
-    if (syscall(SYS_get_mempolicy, &policy, nullptr, 0UL, nullptr, 0UL) != 0 || policy != MPOL_DEFAULT ||
-        syscall(SYS_get_mempolicy, nullptr, &allowed, bits, nullptr, MPOL_F_MEMS_ALLOWED) != 0 || allowed != 3UL) {
+    unsigned long masks[3];
+    if (!ggml_cuda_nccl_tp3_masks(devices, masks) || ncclGetUniqueId(&g.id) != ncclSuccess) {
         return false;
     }
-    unsigned long used = 0;
     for (int i = 0; i < 3; ++i) {
-        int node = -1;
-        if (cudaDeviceGetAttribute(&node, cudaDevAttrHostNumaId, devices[i]) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return false;
-        }
-        if (node != 0 && node != 1) {
-            return false;
-        }
-        tasks[i] = { &g, i, devices[i], 1UL << node, nullptr };
-        used |= tasks[i].mask;
-    }
-    if (used != allowed || ncclGetUniqueId(&g.id) != ncclSuccess) {
-        return false;
+        tasks[i] = { &g, i, devices[i], masks[i], nullptr };
     }
 
     auto init = [](void * ptr) -> void * {

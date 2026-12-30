@@ -3836,6 +3836,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MEDIA_ALLOW_PRIVATE_URLS"));
     add_opt(common_arg(
+        {"--sm75-optimizations"}, "auto|manual|off",
+        "SM75 worker tuning: detect tested profiles, keep explicit settings only, or disable runtime tuning (default: auto)",
+        [](common_params & params, const std::string & value) {
+            if (value != "auto" && value != "manual" && value != "off") {
+                throw std::invalid_argument("expected auto, manual or off for --sm75-optimizations");
+            }
+            params.sm75_optimizations = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SM75_OPTIMIZATIONS"));
+    add_opt(common_arg(
         {"--models-dir"}, "PATH",
         "directory containing models for the router server (default: disabled)",
         [](common_params & params, const std::string & value) {

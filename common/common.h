@@ -749,6 +749,7 @@ struct common_params {
     std::string mcp_servers_json;     // inline JSON with MCP server definitions
 
     // router server configs
+    std::string sm75_optimizations = "auto"; // policy for one llama-server model process
     std::string models_dir    = "";     // directory containing models for the router server
     std::string models_preset = "";     // directory containing model presets for the router server
     int models_max = 4;                 // maximum number of models to load simultaneously

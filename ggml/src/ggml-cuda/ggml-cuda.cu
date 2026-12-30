@@ -4771,8 +4771,35 @@ static bool ggml_cuda_comm_muse_overlap(void * opaque, ggml_cgraph ** current, g
 #endif
 #endif
 
+// Query the selected devices without initializing a communicator or changing policy.
+static bool ggml_cuda_sm75_tp3(ggml_backend_dev_t * devs, bool * local) {
+    *local = false;
+    const auto & info = ggml_cuda_info();
+    if (info.device_count != info.physical_device_count) {
+        return false;
+    }
+    int ids[3];
+    for (int i = 0; i < 3; ++i) {
+        ids[i] = static_cast<ggml_backend_cuda_device_context *>(devs[i]->context)->device;
+        const auto & gpu = info.devices[ids[i]];
+        if (gpu.cc != GGML_CUDA_CC_TURING || gpu.nsm != 56) {
+            return false;
+        }
+    }
+#if defined(__linux__) && !defined(__ANDROID__) && defined(GGML_USE_NCCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 13000 && defined(SYS_get_mempolicy) && defined(SYS_set_mempolicy)
+    unsigned long masks[3];
+    int version = 0;
+    *local = ggml_cuda_nccl_tp3_masks(ids, masks) &&
+             ncclGetVersion(&version) == ncclSuccess && version == 23102;
+#endif
+    return true;
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_cuda_sm75_tp3") == 0) {
+        return (void *) ggml_cuda_sm75_tp3;
+    }
     if (strcmp(name, "ggml_backend_cuda_df7_walk") == 0) {
         return (void *) ggml_backend_cuda_df7_walk;
     }

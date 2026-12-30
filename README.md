@@ -6,6 +6,8 @@ This fork targets Turing SM75 cards running Qwen4-35B-A3B and other GGUF models.
 - The CPU path includes AVX1 repacking for older Xeons. The fork also carries changes to memory management, recurrent state handling and speculative decoding.
 - The Linux build targets CUDA compute capability 7.5 with NCCL, OpenMP and RPC. Shared libraries are resolved relative to the executable.
 
+[Choose a model profile](sm75/profiles/README.md) | [Automatic tuning and overrides](#how-tuning-is-selected) | [Benchmarks](#benchmarks-on-three-cmp-50hx-gpus)
+
 ## Install the SM75 server on Linux
 
 This builds a standalone `llama-server` for NVIDIA Turing GPUs (compute capability 7.5). Build on the machine that will run it. The [build script](sm75/build-qwen4.sh) enables native CPU instructions and only targets SM75. One GPU is enough for the basic example if the model and its context fit. The benchmarks used three 20 GiB CMP 50HX cards.
@@ -23,12 +25,12 @@ Install the [CUDA toolkit](docs/build.md#cuda) including `nvcc`, plus the NCCL r
 
 ### 2. Build and install in a versioned directory
 
-Run these commands in Bash. The pinned commit is the source used for **b13707**. Keep this page open while following the steps because that commit predates this guide. Skip the `git switch` line to build the current default branch. A shallow clone can report a different build number, so compare the commit ID.
+Build from a checkout that includes `sm75/profiles/` and `tools/server/server-sm75.h`. Run the following in Bash. The historical benchmark revisions predate automatic tuning. Check that the resulting server lists `--sm75-optimizations` in its help. A shallow clone can report a different build number, so compare the commit ID.
 
 ```bash
 git clone https://github.com/REXDEVRU/llama.cpp-cmp50hx.git
 cd llama.cpp-cmp50hx
-git switch --detach c77f9f37fecc8bf7a4dc35735ec7ea5f34c6c62b
+test -f tools/server/server-sm75.h && test -d sm75/profiles || exit 1
 export CUDA_HOME=/usr/local/cuda-13.3
 "$CUDA_HOME/bin/nvcc" --version
 HF_UI_VERSION=b13770 JOBS=8 ./sm75/build-qwen4.sh
@@ -41,13 +43,15 @@ Reduce `JOBS` if compilation runs out of RAM. Execute the script directly. Sourc
 The script builds selected targets. For a server-only install, keep the executable and shared libraries together because the runtime search path is `$ORIGIN`. Use a fresh directory for each build. This leaves any existing service untouched.
 
 ```bash
-prefix="$HOME/.local/opt/llama-cmp50hx-$(git rev-parse --short=12 HEAD)"
-mkdir -p "$prefix/bin"
+mkdir -p "$HOME/.local/opt"
+prefix=$(mktemp -d "$HOME/.local/opt/llama-cmp50hx-$(git rev-parse --short=12 HEAD).XXXXXXXX") || exit 1
+mkdir "$prefix/bin" || exit 1
 cp -a build-sm75/bin/{llama-server,libggml*.so*,libllama*.so*,libmtmd.so*} "$prefix/bin/"
 server="$prefix/bin/llama-server"
 echo "$server"
 ldd "$prefix/bin/libllama-server-impl.so"
 "$server" --version
+"$server" --help 2>&1 | grep -F -- --sm75-optimizations
 "$server" --list-devices
 ```
 
@@ -73,35 +77,55 @@ curl -fsS http://127.0.0.1:18080/completion \
 
 Stop the foreground server with Ctrl+C. To roll back, run the executable from the previous directory with its matching profile. See the [server documentation](tools/server/README.md) for additional options.
 
-### Optional Qwen3.8 Q6 profile for three GPUs
+### 4. Run a tuned profile
 
-The fork's per-model settings take effect through the router. For three SM75 GPUs spanning NUMA nodes 0 and 1, check the [NUMA requirements](sm75/README.md#numa-placement-of-nccl-shared-memory-on-linux-sm75-tp3). Save this example as `q6.ini` and replace the model path. It starts with a small context and one slot. The Q6 preset restores the upstream dense MMVQ cutoff of eight rows for Q4_K, Q5_K and Q6_K. Use a dedicated cache directory to keep other cached models out of the router list.
-
-```ini
-version = 1
-[qwen38-q6]
-model = /absolute/path/to/qwen38-q6.gguf
-load-on-startup = true
-dev = CUDA0,CUDA1,CUDA2
-ngl = 999
-sm = tensor
-ts = 0.85,1.0,1.0
-c = 4096
-np = 1
-fa = on
-cache-type-k = q8_0
-cache-type-v = q8_0
-sm75-nccl-local = 1
-nccl-shm-locality = 1
-sm75-k-mmvq-8 = 1
-```
+Pick **one** [ready-to-run preset](sm75/profiles/README.md) for your GGUF. The 11 presets cover all six benchmark models. Each file loads one model at startup. They assume three 20 GiB CMP 50HX cards in PCI bus order and the weight layout under `/srv/models`. Copy the selected file and edit the paths to the target, vision projector and, where specified, the matching local-head draft. Keep all GGUF shards together. See the [profile table](sm75/profiles/README.md) for context sizes and memory requirements.
 
 ```bash
-LLAMA_CACHE="$HOME/.cache/llama-cmp50hx-q6" \
-  "$server" --models-preset "$PWD/q6.ini" --models-max 1 --host 127.0.0.1 --port 18080
+profile=muse-glimmer-1.5-30b-q8_0
+preset="$HOME/$profile.ini"
+if [ ! -e "$preset" ]; then
+  cp "sm75/profiles/$profile.ini" "$preset"
+fi
+printf '%s\n' "$preset"
 ```
 
-Keep the router on a trusted host. The example listens on loopback without authentication. Use `"model":"qwen38-q6"` in the completion request. Adjust the tensor split and context to available memory. For other topologies, omit the two NCCL locality settings. The example runs without speculative decoding. The 512K benchmark also used a compatible MTP head and four draft tokens.
+Open the printed file and adjust the paths. Start the server in the same shell after saving the file. If you have an older copy, compare it with the current template before reusing it. The example uses a loopback listener without authentication.
+
+```bash
+CUDA_DEVICE_ORDER=PCI_BUS_ID LLAMA_CACHE="$HOME/.cache/llama-cmp50hx-$profile" \
+  "$server" --models-preset "$preset" --models-max 1 --host 127.0.0.1 --port 18080
+```
+
+In another terminal, run `curl -fsS http://127.0.0.1:18080/v1/models`. Wait for the selected ID to show `status.value` equal to `loaded`. A healthy router can still be loading the model. Use the INI section name in your request, replacing the Muse ID below if you chose a different profile.
+
+```bash
+curl -fsS http://127.0.0.1:18080/completion \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"muse-glimmer-1.5-30b-q8_0","prompt":"Hello","n_predict":8,"temperature":0}'
+```
+
+### How tuning is selected
+
+`llama-server` defaults to **auto** for both direct model loads and router workers. It reads GGUF metadata and checks the selected devices before loading weights. The profile supplies the model, draft, tensor split, context, KV formats and batch sizes. Auto leaves those choices intact. No tuning variables are required for the supplied profiles.
+
+| Mode | Behavior in each model process |
+| --- | --- |
+| `auto` | Adds compatible settings. An explicit per-model value, including `0`, overrides the corresponding environment variable. Any value already present in the worker environment takes priority over automatic selection. |
+| `manual` | Uses only explicit preset and environment settings, as in b13707. |
+| `off` | Clears the fork's runtime SM75 and DF7 tuning switches and `NCCL_SHM_LOCALITY` for that worker, including inherited values. Build-time kernel changes and the requested speculative method remain in place. Use upstream for a stock baseline. |
+
+Set `--sm75-optimizations manual` on the command line or add `sm75-optimizations = manual` inside the model section. Use a fresh worker after a change. For example, to keep auto selection and disable only the packed Muse weights, add these lines to the Muse section.
+
+```ini
+sm75-optimizations = auto
+sm75-muse-unified = 0
+```
+
+On the benchmark machine, the [Qwen3.8 Q8 256K](sm75/profiles/qwen38-27b-q8-k-xl.ini) preset selects NUMA-local NCCL automatically with one slot, Q8_0 K/V and MTP x4. [Qwen4 Q6 490K MTP](sm75/profiles/qwen4-35b-a3b-q6-k-xl-mtp.ini) keeps the default NCCL placement and enables three Q6 expert switches. See [hardware and model requirements](sm75/README.md#automatic-server-settings) before adapting them.
+
+The startup line `SM75 policy=auto enabled=...` lists configured switches. Each kernel still checks the current operation. On Muse, look for `Muse Q8_0 gate/up packed layers=52 ranks=3` to confirm packing. For local NCCL, check for both `GGML_SM75_NCCL_LOCAL` and `NCCL_SHM_LOCALITY`. Backend info messages can be filtered. See [how to verify placement](sm75/README.md#numa-placement-of-nccl-shared-memory-on-linux-sm75-tp3). A worker can report `enabled=none` on unsupported hardware or when its model only uses the fork's built-in dispatch. See [selection rules and manual overrides](sm75/README.md#automatic-server-settings).
+
 
 ## Benchmarks on three CMP 50HX GPUs
 
@@ -109,18 +133,18 @@ These four profiles improved prefill throughput by **at least 10%** over [upstre
 
 | Model | Total context | Draft | Fork build | Upstream tok/s | Fork tok/s | Prefill gain |
 | --- | ---: | --- | --- | ---: | ---: | ---: |
-| Muse Glimmer 1.5 30B Q8_0 | 1,048,576 | DFlash2 ×15 | b13705 | 624.32 | 997.68 | +59.80% |
-| Qwen3.8 27B Q6_K_XL | 524,288 | MTP ×4 | b13707 | 550.35 | 731.60 | +32.93% |
-| Qwen4 35B A3B Q6_K_XL | 768,000 | DFlash ×7 | b13705 | 1,587.52 | 1,757.14 | +10.68% |
-| Qwen4 35B A3B Q8_K_XL | 262,144 | DFlash ×7 | b13705 | 1,175.59 | 1,295.29 | +10.18% |
+| [Muse Glimmer 1.5 30B Q8_0](sm75/profiles/muse-glimmer-1.5-30b-q8_0.ini) | 1,048,576 | DFlash2 ×15 | b13705 | 624.32 | 997.68 | +59.80% |
+| [Qwen3.8 27B Q6_K_XL](sm75/profiles/qwen38-27b-q6-k-xl-512k.ini) | 524,288 | MTP ×4 | b13707 | 550.35 | 731.60 | +32.93% |
+| [Qwen4 35B A3B Q6_K_XL](sm75/profiles/qwen4-35b-a3b-q6-k-xl.ini) | 768,000 | DFlash ×7 | b13705 | 1,587.52 | 1,757.14 | +10.68% |
+| [Qwen4 35B A3B Q8_K_XL](sm75/profiles/qwen4-35b-a3b-q8-k-xl.ini) | 262,144 | DFlash ×7 | b13705 | 1,175.59 | 1,295.29 | +10.18% |
 
-Each rate comes from one uncached 8,192-token prompt with one active client and greedy decoding. The GPUs ran at P0 with 7,000 MHz memory on PCIe Gen3 ×16. Measurements started after SM clocks stabilized. Loading and warmup were excluded. Percentages use unrounded rates.
+The table reports historical runs with explicit flags. Profile links point to current templates. Historical builds require the [original manual settings](sm75/README.md#historical-benchmark-settings). The harness used `CUDA_DEVICE_ORDER=PCI_BUS_ID` and `GGML_CUDA_P2P=1` on this machine. Peer access is a separate transport setting read during CUDA initialization. On hosts with verified peer access, prefix the launch command with `GGML_CUDA_P2P=1` to reproduce that setting. Each rate comes from one uncached 8,192-token prompt with one active client and greedy decoding. The GPUs ran at P0 with 7,000 MHz memory on PCIe Gen3 ×16. Measurements started after SM clocks stabilized. Loading and warmup were excluded. Percentages use unrounded rates.
 
 [Full b13705 results (CSV)](sm75/benchmarks/b13705.csv) cover 11 profiles. The [b13707 Qwen3.8 Q6 results (CSV)](sm75/benchmarks/b13707.csv) supersede the two earlier Q6 runs and reuse the same upstream baseline. Both Q6 profiles used `sm75-nccl-local = 1`, `nccl-shm-locality = 1` and `sm75-k-mmvq-8 = 1`. The CSV files include generation rates, request times and draft acceptance.
 
 ## DFlash2 experiments
 
-For one-slot DFlash2 with a seven-token draft, the server logs host phase times, logical transfer sizes and the number of completed rounds per verified prefix. Sampler state is cloned only when rollback can use it. The optional switches below are process-wide.
+For one-slot DFlash2 with a seven-token draft, the server logs host phase times, logical transfer sizes and the number of completed rounds per verified prefix. Sampler state is cloned only when rollback can use it. The switches below are process-wide. The [automatic policy](sm75/README.md#automatic-server-settings) selects a subset for matching models. Use `manual` when testing switches individually.
 
 | Environment variable | Effect |
 | --- | --- |
@@ -134,7 +158,7 @@ For one-slot DFlash2 with a seven-token draft, the server logs host phase times,
 | `LLAMA_DF7_GPU_TOP_K=1` | Select candidates on each CUDA vocabulary shard during DF7 verification. Merge candidates on the host and keep the original sampling chain and RNG. |
 | `GGML_SM75_Q6_MOE_MMVQ_MAX=4` | Test grouped MMQ above four rows for Q6_K experts on Turing. Values 4 through 8 are supported. The default is 8. This affects other models in the process and can change numerical results. |
 
-The default verifier uses the configured draft limit. Local replica reads and fused convolutions are opt-in. The existing `--spec-draft-sampling probabilistic` option applies only to requests with positive temperature. See [SM75 checks](sm75/README.md) for validation commands.
+The default verifier uses the configured draft limit. Compatible draft profiles enable local replica reads and fused convolutions automatically. The existing `--spec-draft-sampling probabilistic` option applies only to requests with positive temperature. See [SM75 checks](sm75/README.md) for validation commands.
 
 The upstream README follows. Its release links and CI badges refer to ggml-org.
 

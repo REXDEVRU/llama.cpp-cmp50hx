@@ -5,6 +5,7 @@
 #include "server-service.h"
 #include "server-cors-proxy.h"
 #include "server-storage.h"
+#include "server-sm75.h"
 #include "server-stream.h"
 #include "server-tools.h"
 
@@ -891,6 +892,10 @@ static int server_run_instance(common_params & params, server_role & role, commo
     });
 
     notify_status(SERVER_MODEL_STATUS_LOADING);
+
+    const auto hw = params.sm75_optimizations == "auto" ? server_sm75::probe(params) : server_sm75::hardware{};
+    const auto enabled = server_sm75::configure(params, hw);
+    SRV_INF("SM75 policy=%s enabled=%s\n", params.sm75_optimizations.c_str(), enabled.c_str());
 
     if (!ctx_server.load_model(params)) {
         notify_status(SERVER_MODEL_STATUS_UNLOADED, {{"exit_code", 1}});
