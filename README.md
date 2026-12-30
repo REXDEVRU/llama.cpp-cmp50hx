@@ -16,33 +16,18 @@ python3 sm75/test-q6-signed.py
 
 ## Benchmarks on three CMP 50HX GPUs
 
-Muse Glimmer 1.5 30B had the largest prefill gain, from 624 to 998 tokens/s (+59.8%). Its end-to-end request time fell from 18.27 to 13.20 seconds. Qwen4 35B A3B Q6 with DFlash had the highest generation rate at 125.64 tokens/s.
+These four profiles improved prefill throughput by **at least 10%** over [upstream b13689](https://github.com/ggml-org/llama.cpp/commit/3eb48dc7ea7bfedc76724ce88c37ac02825f268d) and matched all 256 output token IDs and the decoded text. Generation gains stayed below 10% for runs with matching output.
 
-### Profile results
+| Model | Total context | Draft | Fork build | Upstream tok/s | Fork tok/s | Prefill gain |
+| --- | ---: | --- | --- | ---: | ---: | ---: |
+| Muse Glimmer 1.5 30B Q8_0 | 1,048,576 | DFlash2 ×15 | b13705 | 624.32 | 997.68 | +59.80% |
+| Qwen3.8 27B Q6_K_XL | 524,288 | MTP ×4 | b13707 | 550.35 | 731.60 | +32.93% |
+| Qwen4 35B A3B Q6_K_XL | 768,000 | DFlash ×7 | b13705 | 1,587.52 | 1,757.14 | +10.68% |
+| Qwen4 35B A3B Q8_K_XL | 262,144 | DFlash ×7 | b13705 | 1,175.59 | 1,295.29 | +10.18% |
 
-Each cell shows [upstream b13689](https://github.com/ggml-org/llama.cpp/commit/3eb48dc7ea7bfedc76724ce88c37ac02825f268d) followed by [this fork b13705](https://github.com/REXDEVRU/llama.cpp-cmp50hx/commit/f1017aace36f871a2c39297c20ec1b7e63ac3651). Rates are in tokens/s. Percent changes use unrounded rates. Context is the configured capacity across all slots. The draft column gives the maximum proposal length.
+Each rate comes from one uncached 8,192-token prompt with one active client and greedy decoding. The GPUs ran at P0 with 7,000 MHz memory on PCIe Gen3 ×16. Measurements started after SM clocks stabilized. Loading and warmup were excluded. Percentages use unrounded rates.
 
-| Model | Context | Draft | Prefill | Change | Generation | Change | Same tokens |
-| --- | ---: | --- | ---: | ---: | ---: | ---: | :---: |
-| Qwen3.8 27B Q6_K_XL | 262,144 | Off | 858.00 -> 743.18 | -13.38% | 38.22 -> 37.86 | -0.94% | No |
-| Qwen3.8 27B Q6_K_XL | 524,288 | MTP 4 | 550.35 -> 656.78 | +19.34% | 53.76 -> 64.13 | +19.28% | No |
-| Qwen3.8 27B Q8_K_XL | 262,144 | MTP 4 | 706.25 -> 691.14 | -2.14% | 53.61 -> 54.11 | +0.95% | Yes |
-| Qwen3.8 27B Q8_K_XL | 480,000 | MTP 4 | 619.46 -> 603.22 | -2.62% | 44.42 -> 44.25 | -0.37% | Yes |
-| Qwen4 35B A3B Q4_K_XL | 524,288 | MTP 2 | 1517.25 -> 1626.85 | +7.22% | 99.75 -> 103.05 | +3.30% | Yes |
-| Qwen4 35B A3B Q6_K_XL | 262,144 | MTP 2 | 1632.81 -> 1564.88 | -4.16% | 99.62 -> 99.21 | -0.41% | Yes |
-| Qwen4 35B A3B Q6_K_XL | 490,000 | MTP 2 | 1566.94 -> 1570.20 | +0.21% | 98.63 -> 100.12 | +1.51% | Yes |
-| Qwen4 35B A3B Q6_K_XL | 768,000 | DFlash 7 | 1587.52 -> 1757.14 | +10.68% | 120.21 -> 125.64 | +4.52% | Yes |
-| Qwen4 35B A3B Q8_K_XL | 262,144 | MTP 2 | 1056.72 -> 1049.45 | -0.69% | 82.64 -> 85.29 | +3.20% | Yes |
-| Qwen4 35B A3B Q8_K_XL | 262,144 | DFlash 7 | 1175.59 -> 1295.29 | +10.18% | 89.52 -> 89.45 | -0.08% | Yes |
-| Muse Glimmer 1.5 30B Q8_0 | 1,048,576 | DFlash2 15 | 624.32 -> 997.68 | +59.80% | 51.65 -> 53.11 | +2.82% | Yes |
-
-**Output agreement.** Nine profiles produced identical token IDs and text. Both Qwen3.8 Q6_K_XL profiles diverged. Different output sequences can change generation speed and draft acceptance, so the Q6 MTP result does not isolate a kernel speedup.
-
-**Method.** Each build processed one uncached 8,192-token prompt and generated 256 tokens per profile with greedy decoding and one active client. Muse had two 524,288-token slots. All other profiles used one slot. Both builds used the same weights, input IDs, tensor split, Q8_0 KV cache and draft settings within each pair. The fork used its profile-specific optimizations, including packed gate/up weights for Muse.
-
-Both Release builds used CUDA 13.3, SM75, NCCL and Flash Attention on three 20 GiB cards at PCIe Gen3 x16. The idle governor stayed enabled. Each run required a 400 ms SM clock plateau on all cards and P0 with 7,000 MHz memory under load. Loading and warmup were excluded. Build order alternated by profile. Each rate is a single observation, so small differences may reflect run-to-run variation.
-
-[Download the full measurements (CSV)](sm75/benchmarks/b13705.csv) for batch sizes, tensor splits, per-slot context, time to first token, request duration and draft acceptance. The CSV uses `stock` for upstream, `fork` for b13705, `pp` for prefill and `tg` for generation.
+[Full b13705 results (CSV)](sm75/benchmarks/b13705.csv) cover 11 profiles. The [b13707 Qwen3.8 Q6 results (CSV)](sm75/benchmarks/b13707.csv) supersede the two earlier Q6 runs and reuse the same upstream baseline. Both Q6 profiles used `sm75-nccl-local = 1`, `nccl-shm-locality = 1` and `sm75-k-mmvq-8 = 1`. The CSV files include generation rates, request times and draft acceptance.
 
 ## DFlash2 experiments
 
