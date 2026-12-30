@@ -6,13 +6,102 @@ This fork targets Turing SM75 cards running Qwen4-35B-A3B and other GGUF models.
 - The CPU path includes AVX1 repacking for older Xeons. The fork also carries changes to memory management, recurrent state handling and speculative decoding.
 - The Linux build targets CUDA compute capability 7.5 with NCCL, OpenMP and RPC. Shared libraries are resolved relative to the executable.
 
-Build on the deployment host with CUDA, NCCL, CMake and Ninja installed. Set `CUDA_HOME` if the CUDA toolkit is outside the default path. The build script does not install files or manage a service.
+## Install the SM75 server on Linux
+
+This builds a standalone `llama-server` for NVIDIA Turing GPUs (compute capability 7.5). Build on the machine that will run it. The [build script](sm75/build-qwen4.sh) enables native CPU instructions and only targets SM75. One GPU is enough for the basic example if the model and its context fit. The benchmarks used three 20 GiB CMP 50HX cards.
+
+### 1. Prepare the host
+
+The test host used Ubuntu 22.04 x86-64, GCC 11.4, CMake 3.22, Ninja 1.10, NVIDIA driver 610.43.03, CUDA Toolkit 13.3 and NCCL 2.31.2. Install a compatible NVIDIA driver first and confirm that `nvidia-smi` lists your cards.
 
 ```bash
-JOBS=8 ./sm75/build-qwen4.sh
-python3 sm75/test-q6-signed.py
-./build-sm75/bin/llama-server --version
+sudo apt update
+sudo apt install git build-essential cmake ninja-build python3 libssl-dev ca-certificates curl
 ```
+
+Install the [CUDA toolkit](docs/build.md#cuda) including `nvcc`, plus the NCCL runtime and development headers for your CUDA version. With NVIDIA's Ubuntu package repository configured for CUDA 13.3, the package names are `cuda-toolkit-13-3`, `libnccl2` and `libnccl-dev`. Choose the same CUDA variant and NCCL version for both packages. Set `CUDA_HOME` below to your toolkit directory. The [CUDA installation guide](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/) and [NCCL installation guide](https://docs.nvidia.com/deeplearning/nccl/install-guide/index.html) cover repository setup.
+
+### 2. Build and install in a versioned directory
+
+Run these commands in Bash. The pinned commit is the source used for **b13707**. Keep this page open while following the steps because that commit predates this guide. Skip the `git switch` line to build the current default branch. A shallow clone can report a different build number, so compare the commit ID.
+
+```bash
+git clone https://github.com/REXDEVRU/llama.cpp-cmp50hx.git
+cd llama.cpp-cmp50hx
+git switch --detach c77f9f37fecc8bf7a4dc35735ec7ea5f34c6c62b
+export CUDA_HOME=/usr/local/cuda-13.3
+"$CUDA_HOME/bin/nvcc" --version
+HF_UI_VERSION=b13770 JOBS=8 ./sm75/build-qwen4.sh
+python3 sm75/test-q6-signed.py
+ctest --test-dir build-sm75 --output-on-failure -R '^(test-alloc|test-quantize-fns)$'
+```
+
+Reduce `JOBS` if compilation runs out of RAM. Execute the script directly. Sourcing it hides CUDA devices in your shell. The build can fetch prebuilt chat UI assets from Hugging Face. The API also works without the embedded UI. `HF_UI_VERSION` selects the UI assets independently of the server version.
+
+The script builds selected targets. For a server-only install, keep the executable and shared libraries together because the runtime search path is `$ORIGIN`. Use a fresh directory for each build. This leaves any existing service untouched.
+
+```bash
+prefix="$HOME/.local/opt/llama-cmp50hx-$(git rev-parse --short=12 HEAD)"
+mkdir -p "$prefix/bin"
+cp -a build-sm75/bin/{llama-server,libggml*.so*,libllama*.so*,libmtmd.so*} "$prefix/bin/"
+server="$prefix/bin/llama-server"
+echo "$server"
+ldd "$prefix/bin/libllama-server-impl.so"
+"$server" --version
+"$server" --list-devices
+```
+
+Check for missing libraries in `ldd`. The fork's libraries should resolve inside `$prefix/bin` and `libnccl.so` should be present for multi-GPU inference. CMake can finish without NCCL even when requested. If it is missing, install the matching development package and rebuild. Check that the device list includes your intended GPUs.
+
+### 3. Serve a local GGUF and check the API
+
+Supply a text model in GGUF format. Weights are separate from this repository. For a split model use the first shard and keep all shards together. Replace the example path and choose a free port.
+
+```bash
+model="/absolute/path/to/model.gguf"
+"$server" -m "$model" -ngl 99 -c 2048 -np 1 --host 127.0.0.1 --port 18080
+```
+
+From another terminal, wait for `/health` to return `{"status":"ok"}`, then send a short request. Check the server log for GPU offload. If VRAM is tight, lower `-ngl` or use a smaller quantization.
+
+```bash
+curl -fsS http://127.0.0.1:18080/health
+curl -fsS http://127.0.0.1:18080/completion \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"Hello","n_predict":8,"temperature":0}'
+```
+
+Stop the foreground server with Ctrl+C. To roll back, run the executable from the previous directory with its matching profile. See the [server documentation](tools/server/README.md) for additional options.
+
+### Optional Qwen3.8 Q6 profile for three GPUs
+
+The fork's per-model settings take effect through the router. For three SM75 GPUs spanning NUMA nodes 0 and 1, check the [NUMA requirements](sm75/README.md#numa-placement-of-nccl-shared-memory-on-linux-sm75-tp3). Save this example as `q6.ini` and replace the model path. It starts with a small context and one slot. The Q6 preset restores the upstream dense MMVQ cutoff of eight rows for Q4_K, Q5_K and Q6_K. Use a dedicated cache directory to keep other cached models out of the router list.
+
+```ini
+version = 1
+[qwen38-q6]
+model = /absolute/path/to/qwen38-q6.gguf
+load-on-startup = true
+dev = CUDA0,CUDA1,CUDA2
+ngl = 999
+sm = tensor
+ts = 0.85,1.0,1.0
+c = 4096
+np = 1
+fa = on
+cache-type-k = q8_0
+cache-type-v = q8_0
+sm75-nccl-local = 1
+nccl-shm-locality = 1
+sm75-k-mmvq-8 = 1
+```
+
+```bash
+LLAMA_CACHE="$HOME/.cache/llama-cmp50hx-q6" \
+  "$server" --models-preset "$PWD/q6.ini" --models-max 1 --host 127.0.0.1 --port 18080
+```
+
+Keep the router on a trusted host. The example listens on loopback without authentication. Use `"model":"qwen38-q6"` in the completion request. Adjust the tensor split and context to available memory. For other topologies, omit the two NCCL locality settings. The example runs without speculative decoding. The 512K benchmark also used a compatible MTP head and four draft tokens.
 
 ## Benchmarks on three CMP 50HX GPUs
 
