@@ -134,10 +134,9 @@ inline flags select(const common_params & p, const hardware & hw) {
         target.count(41, ".ffn_gate_exps.weight", GGML_TYPE_Q6_K, 2048, 512, 256) == 40;
     const bool moe_q8 = moe && target.matches("general.file_type", LLAMA_FTYPE_MOSTLY_Q8_0) &&
         target.count(41, ".ffn_gate_exps.weight", GGML_TYPE_Q8_0, 2048, 512, 256) == 40;
+    const bool moe_q6_mtp = moe_q6 && mtp && p.n_ctx == 262144 && d.n_max == 2;
     flags out;
-    if (q6) {
-        out.push_back("GGML_SM75_K_MMVQ_8");
-    } else if (muse) {
+    if (muse) {
         if (target.count(52, ".ffn_gate.weight", GGML_TYPE_Q8_0, 6656, 19968) != 52 ||
             target.count(52, ".ffn_up.weight",   GGML_TYPE_Q8_0, 6656, 19968) != 52) {
             return {};
@@ -147,10 +146,12 @@ inline flags select(const common_params & p, const hardware & hw) {
                "GGML_SM75_MUSE_UNIFIED", "GGML_SM75_MUSE_640"};
     } else if (moe_q4 || moe_q6) {
         out = {"GGML_SM75_Q6_MOE_TILE", "GGML_SM75_Q6_PAIR", "GGML_SM75_Q6_PROJECT"};
-    } else if (!moe_q8 && !q8_mtp) {
+    } else if (!q6 && !moe_q8 && !q8_mtp) {
         return {};
     }
-    if (hw.local && (muse || q6 || q8_mtp)) {
+    // Keep dense K-quant dispatch identical to the untuned fork. The
+    // eight-row cutoff remains an explicit override, independent of NUMA.
+    if (hw.local && (muse || q6 || q8_mtp || moe_q6_mtp)) {
         out.push_back("GGML_SM75_NCCL_LOCAL");
         out.push_back("NCCL_SHM_LOCALITY");
     }

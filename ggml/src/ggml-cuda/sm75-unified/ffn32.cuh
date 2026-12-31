@@ -9,6 +9,7 @@ constexpr int N=32, H=6656;
 static_assert(sizeof(block_q8_0)==34 && sizeof(block_q8_1_mmq)==144);
 }
 #include "layout.cuh"
+#include "stream-k.cuh"
 namespace ffn32 {
 struct PackedTile { int4 y[2*32*9]; };
 struct Tile {
@@ -37,23 +38,21 @@ __global__ __launch_bounds__(128,2) void mm(
     float *__restrict__ dst, float *__restrict__ tmp, float *raw_up, float *raw_gate) {
 #if __CUDA_ARCH__ == 750
     static_assert(K%256==0 && M%128==0);
-    static_assert(!Split || (!Fused && M==6144 && K==H));
+    static_assert(!Split || K==H);
     static_assert(ggml_cuda_mmq_get_I(GGML_TYPE_Q8_0,32,false,GGML_PREC_Q8)==128);
     static_assert(ggml_cuda_mmq_get_K_vram(GGML_TYPE_Q8_0,32,false,GGML_PREC_Q8)==256);
-    static_assert(!Packed || (K==H && (Fused || Split)));
+    static_assert(!Packed || K==H);
     using Local = typename std::conditional<Packed,PackedTile,Tile>::type;
     __shared__ Local sm;
     const int lane=threadIdx.x, warp=threadIdx.y, t=warp*32+lane;
     constexpr int steps=K/256;
-    // Keep the 56 stock Stream-K boundaries for M=6144. Each half
-    // of an original 128-row tile writes to its own half of the same scratch.
-    const int cta=blockIdx.x/2, half_row=(blockIdx.x%2)*64;
-    const int first=Split ? cta*(M/128*steps)/56 : 0;
-    const int end=Split ? (cta+1)*(M/128*steps)/56 : steps;
+    const muse_mmq::partition<Fused> part(M/128*steps);
+    const int first=Split ? part.first : 0;
+    const int end=Split ? part.end : steps;
     for (int begin=first;begin<end;) {
         const int it=begin/steps;
         const int stop=min(end,(it+1)*steps);
-        const int base=Split ? it*128+half_row : blockIdx.x*(Fused?32:64);
+        const int base=Split ? it*128+part.row : blockIdx.x*(Fused?32:64);
         float sum[4][4]={};
         constexpr int stride=Fused ? 4 : 8;
         const int4 *w=nullptr;
@@ -135,11 +134,20 @@ __global__ __launch_bounds__(128,2) void mm(
                 const int col=j*8+2*(lane%4)+l%2;
                 const int row=warp*(Fused?8:16)+lane/4+8*(l/2);
                 const int pos=col*M+base+row;
-                if constexpr (Fused) {
+                const int scratch=(part.block*N+col)*128+part.row+row;
+                if constexpr (Fused && Split) {
+                    if (partial) {
+                        tmp[scratch]=sum[j][l];
+                        tmp[(gridDim.x/4)*N*128+scratch]=sum[j][l+2];
+                    } else {
+                        raw_up[pos]=sum[j][l];
+                        raw_gate[pos]=sum[j][l+2];
+                    }
+                } else if constexpr (Fused) {
                     if (Inspect) {raw_up[pos]=sum[j][l]; raw_gate[pos]=sum[j][l+2];}
                     dst[pos]=ggml_cuda_op_glu_single(GGML_GLU_OP_SWIGLU,sum[j][l+2],sum[j][l],0);
                 } else if (partial) {
-                    tmp[(cta*32+col)*128+half_row+row]=sum[j][l];
+                    tmp[scratch]=sum[j][l];
                 } else {
                     dst[pos]=sum[j][l];
                 }
@@ -153,18 +161,21 @@ __global__ __launch_bounds__(128,2) void mm(
 }
 
 template<int K,int M,bool Fused=false,bool Inspect=false,bool Packed=false>
-void launch(cudaStream_t s,const void *x,const void *g,const void *y,void *dst,float *tmp,
+void launch(cudaStream_t s,const void *x,const void *g,const void *y,void *dst,float *tmp,int blocks,
             float *up=nullptr,float *gate=nullptr) {
-    constexpr bool split=M==6144;
-    constexpr int blocks=split?112:M/(Fused?32:64);
-    mm<K,M,Fused,split,Inspect,Packed><<<blocks,dim3(32,4),0,s>>>(
-        (const int4 *)x,(const int4 *)g,(const int4 *)y,(float *)dst,tmp,up,gate);
-    if constexpr (split) {
-        const auto one=init_fastdiv_values(1);
-        const auto cfg=ggml_cuda_mmq_get_config(GGML_TYPE_Q8_0,N,false,GGML_CUDA_CC_TURING,GGML_PREC_Q8);
-        mul_mat_q_stream_k_fixup<GGML_TYPE_Q8_0,N,false,GGML_PREC_Q8,GGML_TYPE_F32>
-            <<<dim3(56,4),dim3(32,cfg.nthreads/64),0,s>>>(nullptr,nullptr,(float *)dst,tmp,
-            init_fastdiv_values(K/32),M,N,M,one,M*N,one,M*N,one,make_uint3(0,0,0));
+    if (tmp) {
+        mm<K,M,Fused,true,Inspect,Packed><<<blocks*muse_mmq::partition<Fused>::parts,dim3(32,4),0,s>>>(
+            (const int4 *)x,(const int4 *)g,(const int4 *)y,(float *)dst,tmp,up,gate);
+    } else {
+        mm<K,M,Fused,false,Inspect,Packed><<<M/(Fused?32:64),dim3(32,4),0,s>>>(
+            (const int4 *)x,(const int4 *)g,(const int4 *)y,(float *)dst,nullptr,up,gate);
+        return;
+    }
+    if constexpr (Fused) {
+        muse_mmq::finish<M,N>(s,blocks,up,tmp);
+        muse_mmq::finish<M,N>(s,blocks,gate,tmp+blocks*N*128);
+    } else {
+        muse_mmq::finish<M,N>(s,blocks,(float *)dst,tmp);
     }
 }
 }

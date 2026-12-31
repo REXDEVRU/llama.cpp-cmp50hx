@@ -4584,7 +4584,7 @@ static void ggml_cuda_muse_ffn_part(ggml_backend_cuda_context & ctx, const nv_bf
     }
     ggml_cuda_op_rms_norm_fused(ctx, &pre, &scaled);
     if (muse_packed(n[5]->src[0]) || muse_packed(n[6]->src[0])) {
-        muse_slice(ctx, n[5]->src[0], n[6]->src[0], scaled, glu);
+        muse_slice(ctx, n[5]->src[0], n[6]->src[0], scaled, glu, n[7]->ne[1], first);
     } else {
         ggml_cuda_muse_ffn_slice(ctx, n, &scaled, &glu);
     }
@@ -4782,7 +4782,7 @@ static bool ggml_cuda_sm75_tp3(ggml_backend_dev_t * devs, bool * local) {
     for (int i = 0; i < 3; ++i) {
         ids[i] = static_cast<ggml_backend_cuda_device_context *>(devs[i]->context)->device;
         const auto & gpu = info.devices[ids[i]];
-        if (gpu.cc != GGML_CUDA_CC_TURING || gpu.nsm != 56) {
+        if (gpu.cc != GGML_CUDA_CC_TURING || gpu.nsm <= 0) {
             return false;
         }
     }

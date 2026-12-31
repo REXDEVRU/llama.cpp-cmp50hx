@@ -2175,7 +2175,7 @@ static int ggml_cuda_try_fuse_mul_mat_vec_q_group(ggml_backend_cuda_context * cu
 }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-// Require the exact full-size baseline fusions, not just compatible shapes.
+// The packed kernel also reproduces non-fused MMQ partitions.
 // No extra reads of the normalized FFN activation may survive this rewrite.
 bool ggml_cuda_muse_can_start_ffn(const ggml_cgraph * graph, int hidden) {
     if (graph->n_nodes != 9) {
@@ -2234,7 +2234,10 @@ bool ggml_cuda_muse_can_start_ffn(const ggml_cgraph * graph, int hidden) {
             !ggml_cuda_tensors_overlap(n[4], n[7]) &&
             ggml_cuda_can_fuse(graph, 3, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {}) &&
             ggml_cuda_can_fuse(graph, 5, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, {}) &&
-            ggml_cuda_should_fuse_mul_mat_q(n[6], n[5], n[7]) &&
+            (ggml_cuda_should_fuse_mul_mat_q(n[6], n[5], n[7]) ||
+             (muse_packed(n[5]->src[0]) && muse_packed(n[6]->src[0]) &&
+              ggml_cuda_mul_mat_q_fusion_matches(n[6], n[5], n[7], ggml_cuda_get_device()) &&
+              ggml_get_op_params_i32(n[5], 1) == GGML_HINT_NONE && ggml_get_op_params_i32(n[6], 1) == GGML_HINT_NONE)) &&
             ggml_cuda_muse_can_slice(n[6], ggml_cuda_get_device());
 }
 #endif

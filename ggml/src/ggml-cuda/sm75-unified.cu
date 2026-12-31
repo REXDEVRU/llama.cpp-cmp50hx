@@ -4,6 +4,8 @@
 #include "mm.cuh"
 #include "fusion.cuh"
 #include "unary.cuh"
+#include "sm75-muse.cuh"
+#include "sm75-unified/partition.h"
 #include "sm75-unified/ffn32.cuh"
 #include "sm75-unified/gate1.cuh"
 #include "sm75-unified/gate16.cuh"
@@ -25,7 +27,7 @@ bool muse_pack_pair(ggml_tensor * g, ggml_tensor * u, int d, bool commit) {
         return false;
     }
     const auto & dev = ggml_cuda_info().devices[d];
-    if (dev.cc != 750 || dev.nsm != 56 || ggml_cuda_highest_compiled_arch(dev.cc) != 750) return false;
+    if (dev.cc != 750 || dev.nsm <= 0 || ggml_cuda_highest_compiled_arch(dev.cc) != 750) return false;
     for (auto * t : { g, u }) {
         if (t->op != GGML_OP_NONE || t->extra || t->view_src || t->type != GGML_TYPE_Q8_0 ||
             !ggml_is_matrix(t) || !ggml_is_contiguous(t) || t->ne[0] != H || t->ne[1] != m) return false;
@@ -66,10 +68,8 @@ static const Group * muse_weights(ggml_tensor * g, ggml_tensor * u) {
 }
 
 void muse_slice(ggml_backend_cuda_context & ctx, ggml_tensor * g, ggml_tensor * u,
-                const ggml_tensor & x, ggml_tensor & out) {
-    const int n=x.ne[1];
-    GGML_ASSERT(n==128 || n==384 || n==512 || n==640);
-    ffn32::direct_slice(ctx,muse_weights(g,u),x,out);
+                const ggml_tensor & x, ggml_tensor & out, int full, int first) {
+    ffn32::direct_slice(ctx,muse_weights(g,u),x,out,full,first);
 }
 
 // Keep temporary Q8_0 storage alive until all consumers have been submitted.
@@ -117,12 +117,16 @@ void muse_single(ggml_backend_cuda_context & ctx, ggml_tensor * node) {
 }
 
 void muse_pair(ggml_backend_cuda_context & ctx, ggml_tensor * g, ggml_tensor * u,
-               ggml_tensor * glu, bool mmq, bool mmvq) {
+               ggml_tensor * glu, bool fuse_mmq, bool mmvq) {
     const Group * weights=muse_weights(g->src[0],u->src[0]);
     const int n=glu->ne[1], m=glu->ne[0];
     const auto s=ctx.stream();
     auto * x=u->src[1];
     const bool q8=ggml_cuda_mmq_get_prec_src1(GGML_TYPE_Q8_0,ggml_prec_get_src(u,1),750)==GGML_PREC_Q8;
+    if (q8 && ggml_cuda_muse_rows(n) && ggml_cuda_muse_can_slice(u,ctx.device)) {
+        ffn32::direct_slice(ctx,weights,*x,*glu,n,0);
+        return;
+    }
     if ((n!=1 && n!=16 && n!=32) || !q8) {
         const size_t bytes=ggml_nbytes(g->src[0]);
         ggml_cuda_pool_alloc<char> native(ctx.pool(),2*bytes);
@@ -130,12 +134,12 @@ void muse_pair(ggml_backend_cuda_context & ctx, ggml_tensor * g, ggml_tensor * u
         muse_native(s,&wg,native.get(),native.get()+bytes);
         wg.data=native.get(); wu.data=native.get()+bytes;
         wg.extra=wu.extra=nullptr;
-        if (mmq || mmvq) {
+        if (fuse_mmq || mmvq) {
             ggml_cuda_mm_fusion_args_host fusion{};
             fusion.gate=&wg;
             fusion.glu_op=GGML_GLU_OP_SWIGLU;
             fusion.prec_src1=ggml_prec_get_src(u,1);
-            if (mmq) ggml_cuda_mul_mat_q(ctx,&wu,x,nullptr,glu,&fusion);
+            if (fuse_mmq) ggml_cuda_mul_mat_q(ctx,&wu,x,nullptr,glu,&fusion);
             else ggml_cuda_mul_mat_vec_q(ctx,&wu,x,nullptr,glu,&fusion);
         } else {
             ggml_tensor a=*g,b=*u,c=*glu;
@@ -149,12 +153,19 @@ void muse_pair(ggml_backend_cuda_context & ctx, ggml_tensor * g, ggml_tensor * u
         }
         return;
     }
-    // A fused allocation may reuse the intermediate gate/up buffers. The
-    // middle rank therefore writes both projections into private scratch.
+    // A fused allocation may reuse intermediate tensors. Finish any
+    // partial gate/up sums in private buffers before the nonlinearity.
     const bool mid=m==6144;
+    const int tiles=m/128;
+    // fuse_mmq already includes the paired tile efficiency check. Only
+    // separate matmuls use the regular, full-height Stream-K partition.
+    const int blocks=(n==1 || fuse_mmq) ? tiles :
+        muse_mmq::blocks(tiles,H/256,ggml_cuda_info().devices[ctx.device].nsm);
+    const bool split=tiles%blocks!=0;
+    const bool separate=mid || split;
     ggml_cuda_pool_alloc<float> raw(ctx.pool());
-    float * gate=mid ? raw.alloc(2*m*n) : nullptr;
-    float * up=mid ? gate+m*n : nullptr;
+    float * gate=separate ? raw.alloc(2*m*n) : nullptr;
+    float * up=separate ? gate+m*n : nullptr;
     if (n==1) {
         ggml_cuda_pool_alloc<block_q8_1> y(ctx.pool());
         const auto * q=static_cast<const block_q8_1 *>(ggml_cuda_convert_lookup(ctx,x,GGML_TYPE_Q8_1));
@@ -169,24 +180,26 @@ void muse_pair(ggml_backend_cuda_context & ctx, ggml_tensor * g, ggml_tensor * u
         ggml_cuda_pool_alloc<float> fix(ctx.pool());
         quantize_mmq_q8_1_cuda(x->data,GGML_TYPE_F32,nullptr,y.get(),GGML_TYPE_Q8_0,
                                H,H,H*n,H*n,H,n,1,1,s);
+        if (split) {
+            fix.alloc((mid ? 1 : 2)*blocks*n*128);
+        }
         if (mid) {
-            fix.alloc(56*n*128);
             const auto * upper=weights+(m/16)*(H/256);
             if (n==16) {
-                direct16::launch<false>(s,weights,y.get(),gate,fix.get());
-                direct16::launch<false>(s,upper,y.get(),up,fix.get());
+                direct16::launch<false>(s,weights,y.get(),gate,fix.get(),blocks);
+                direct16::launch<false>(s,upper,y.get(),up,fix.get(),blocks);
             } else {
-                ffn32::launch<H,6144,false,false,true>(s,weights,nullptr,y.get(),gate,fix.get());
-                ffn32::launch<H,6144,false,false,true>(s,upper,nullptr,y.get(),up,fix.get());
+                ffn32::launch<H,6144,false,false,true>(s,weights,nullptr,y.get(),gate,fix.get(),blocks);
+                ffn32::launch<H,6144,false,false,true>(s,upper,nullptr,y.get(),up,fix.get(),blocks);
             }
         } else if (n==16) {
-            direct16::launch<true>(s,weights,y.get(),glu->data,nullptr);
+            direct16::launch<true>(s,weights,y.get(),glu->data,fix.get(),blocks,up,gate);
         } else {
-            ffn32::launch<H,6912,true,false,true>(s,weights,nullptr,y.get(),glu->data,nullptr);
+            ffn32::launch<H,6912,true,false,true>(s,weights,nullptr,y.get(),glu->data,fix.get(),blocks,up,gate);
         }
     }
     CUDA_CHECK(cudaGetLastError());
-    if (mid) {
+    if (separate) {
         auto a=*g,b=*u,c=*glu;
         a.data=gate; b.data=up;
         c.src[0]=&a; c.src[1]=&b;

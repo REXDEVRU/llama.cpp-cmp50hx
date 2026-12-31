@@ -38,20 +38,23 @@ For server tests, use the same target, draft, sampling parameters, token budget 
 
 Use a [model preset](profiles/README.md) with the current `llama-server`. The [mode selector](../README.md#how-tuning-is-selected) runs once per model process, after path resolution and before loading the target or draft. The router itself receives no automatic tuning flags. Direct invocation with the same model and arguments uses the same policy. The selectors below apply to the server. Standalone backend tests still need explicit environment variables.
 
-The hardware check requires tensor parallelism across three distinct physical SM75 devices with 56 SMs each in one CUDA backend. The selector checks tensor dimensions and counts in the first GGUF shard. Different quantizations, incomplete metadata and other shard layouts can leave individual optimizations inactive. The backend still validates the operation before dispatch.
+The hardware check requires tensor parallelism across three distinct physical SM75 devices in one CUDA backend. Each device must report a positive SM count. The counts may differ. The selector checks tensor dimensions and counts in the first GGUF shard. Different quantizations, incomplete metadata and other shard layouts can leave individual optimizations inactive. The backend still validates the operation before dispatch.
 
 | Matching configuration | Settings added by `auto` |
 | --- | --- |
 | Muse Glimmer 52 layers, 6656 x 19968 Q8_0 gate/up throughout, split 9,8,9 and Q8_0 K/V | `sm75-muse-q8`, `-proj`, `-norm`, `-upload`, `-overlap`, `-ffn-overlap`, `-unified`, `-640` (all with the `sm75-muse` prefix) |
 | Muse above with greedy DFlash2 x15 on a target rank, two slots, split KV, draft microbatch 256 | Additional `sm75-muse-draft`, `sm75-muse-kv`, `sm75-muse-solo`, `sm75-muse-pair`. Continuous batching with batch 2048 and microbatch 768 adds `sm75-muse-sched`. |
-| Qwen3.8 27B UD Q6_K_XL (65 blocks) | `sm75-k-mmvq-8` restores the eight-row dense K-quant cutoff for Q4_K, Q5_K and Q6_K. |
+| Qwen3.8 27B UD Q6_K_XL (65 blocks) | Keep the fork's default dense MMVQ cutoff of three rows. Set `sm75-k-mmvq-8 = 1` explicitly to use the eight-row upstream cutoff for Q4_K, Q5_K and Q6_K. Changing kernels can change token IDs. |
 | Muse and Qwen3.8 Q6 above, with [supported NUMA placement](#numa-placement-of-nccl-shared-memory-on-linux-sm75-tp3) | `sm75-nccl-local = 1` and `nccl-shm-locality = 1` |
 | Qwen4 35B A3B UD Q6_K_XL or mixed Q4_K_XL with Q6_K down experts | `GGML_SM75_Q6_MOE_TILE`, `GGML_SM75_Q6_PAIR`, `GGML_SM75_Q6_PROJECT` for eligible Q6_K operations |
 | Greedy local DFlash x7 on Qwen4 Q6/Q8 or DFlash2 x15 on Muse, compatible draft dimensions and convolution | `LLAMA_DF7_LOCAL`, `LLAMA_DF7_CONV`, `LLAMA_DF7_GPU_TOP_K` |
 | Qwen3.8 Q8 with 65 Q8_0 gate/up pairs, `c = 262144`, MTP x4 | With one slot, Q8_0 K/V and supported NUMA placement, add `sm75-nccl-local = 1` and `nccl-shm-locality = 1`. The dense MMVQ cutoff stays unchanged. |
+| Qwen4 Q6 as above with one slot, `c = 262144`, MTP x2 and Q8_0 K/V | Also add `sm75-nccl-local = 1` and `nccl-shm-locality = 1` on supported NUMA hosts. The larger MTP profile and DFlash keep default placement. |
 | Qwen3.8 Q8 at 480000 and Qwen4 Q8 MTP | Built-in kernel dispatch only |
 
 `sm75-muse-unified = 1` sets `GGML_SM75_MUSE_UNIFIED=1`. The loader checks all gate/up pairs before packing them once on the selected GPUs. The GGUF on disk is unchanged. Set the option to `0` to retain native weights. Experimental walk, Q8 pair, adaptive verifier and expert cutoff overrides remain manual.
+
+Packed Muse gate/up uses the local MMQ schedule for each rank. Whole tiles write the result directly. For split tiles, gate and up accumulate separately in FP32 before SwiGLU. The two attention slices use the original batch geometry. No SM count override is needed after a hardware change.
 
 For presets use the keys below inside the model section. With direct invocation use the corresponding environment variables. The flags listed in the startup log describe the worker configuration. Check backend messages for actual use. Automatic settings are applied after process startup and may be absent from Linux `/proc/PID/environ`.
 
@@ -109,10 +112,10 @@ Check both switches in the worker startup log. If visible, `NCCL TP3 initialized
 
 ## Muse Q8_0 prefill on SM75
 
-Two worker presets target the 56-SM CMP 50HX tensor split with local FFN widths 6912/6144/6912 and prefill batches of 768 and 512. Each defaults to off.
+Two worker presets target the CMP 50HX tensor split with local FFN widths 6912/6144/6912 and prefill batches of 768 and 512. Each defaults to off.
 
 * `sm75-muse-q8 = 1` sets `GGML_SM75_MUSE_Q8=1`. Four consecutive Q8_0 projections of the same 6656-wide F32 input (two 2048 and two 128 outputs) share a single Q8_1 conversion. Each MMQ still owns its output and original Stream-K partition. Noncontiguous tensors, other shapes, concurrent streams and disabled fusion take the regular path.
-* `sm75-muse-proj = 1` sets `GGML_SM75_MUSE_PROJ=1`. The output and down projections use 128 by 128 whole tiles for K of 2048, 6144 or 6912 and M of 6656. The original launch also assigns one block per tile at 312 or 208 tiles on 56 SMs. The kernel uses the existing int8 MMA loop and scale order. Decode and tail batches use the original dispatch.
+* `sm75-muse-proj = 1` sets `GGML_SM75_MUSE_PROJ=1`. The output and down projections use 128 by 128 whole tiles for K of 2048, 6144 or 6912 and M of 6656. Split tiles preserve the per-device Stream-K boundaries of the full batch, including when attention overlaps communication. The kernel uses the existing int8 MMA loop and scale order. Decode and tail batches use the original dispatch.
 
 Compare every output byte for two different activations per graph, including fallback batches 511 and 16. Run on an idle SM75 worker with the local shared libraries.
 
@@ -244,7 +247,7 @@ c++ -std=c++17 -O2 -Wall -Wextra -Werror sm75/test-df15-schedule.cpp -o build-sm
 build-sm75/bin/test-df15-schedule
 ```
 
-The independent preset `sm75-muse-640 = 1` sets `GGML_SM75_MUSE_640=1` for the worker. It extends the existing Q8 input sharing, output projection, mirrored upload and post-NCCL normalization paths to 640 rows. Each path still requires its own flag and constraints. The option applies to any eligible 640-row input in this worker, including prompt tails. It does not change batch boundaries. The projection uses 260 whole tiles on 56 SMs (260/280 occupancy by wave), preserving the original unsplit K order.
+The independent preset `sm75-muse-640 = 1` sets `GGML_SM75_MUSE_640=1` for the worker. It extends the existing Q8 input sharing, output projection, mirrored upload and post-NCCL normalization paths to 640 rows. Each path still requires its own flag and constraints. The option applies to any eligible 640-row input in this worker, including prompt tails. It does not change batch boundaries. The projection uses the same full-batch K partition as the regular MMQ path.
 
 Repeat the Q8 and normalization tests above with GGML_SM75_MUSE_640=0 and 1 while leaving all four paths enabled. Compare Q8 output bytes and require both normalization runs to pass, including the 639 and 641 fallbacks. With LLAMA_MUSE_TIMING=1 check for one-time "Muse 640 dispatch" lines for each path. Compare the scheduler with the extension off and on at identical admission steps before comparing with the unscheduled worker.
 

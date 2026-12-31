@@ -49,9 +49,9 @@ int main(int argc, char ** argv) {
     const bool dense = name.find("qwen38-27b-q6") == 0;
     const bool moe = name.find("qwen4-35b-a3b-q6") == 0 || name.find("qwen4-35b-a3b-q4") == 0;
     CHECK(draft == (muse || name == "qwen4-35b-a3b-q6-k-xl" || name == "qwen4-35b-a3b-q8-k-xl"));
-    const bool mtp_local = name == "qwen38-27b-q8-k-xl";
+    const bool mtp_local = name == "qwen38-27b-q8-k-xl" || name == "qwen4-35b-a3b-q6-k-xl-256k-mtp";
     const bool local = dense || muse || mtp_local;
-    const auto expected = (muse ? 13u : dense ? 1u : moe ? 3u : 0u) + (draft ? 3u : 0u) + (local ? 2u : 0u);
+    const auto expected = (muse ? 13u : moe ? 3u : 0u) + (draft ? 3u : 0u) + (local ? 2u : 0u);
     const auto auto_flags = select(p, hw);
     printf("%s expected=%u actual=%zu\n", name.c_str(), expected, auto_flags.size());
     CHECK(auto_flags.size() == expected);
@@ -61,7 +61,7 @@ int main(int argc, char ** argv) {
     CHECK(has("GGML_SM75_MUSE_UNIFIED") == muse);
     CHECK(has("GGML_SM75_MUSE_SCHED") == muse);
     CHECK(has("LLAMA_DF7_GPU_TOP_K") == draft);
-    CHECK(has("GGML_SM75_K_MMVQ_8") == dense);
+    CHECK(!has("GGML_SM75_K_MMVQ_8"));
     CHECK(has("GGML_SM75_Q6_PROJECT") == moe);
     CHECK(!has("GGML_SM75_MUSE_WALK") && !has("GGML_SM75_Q8_PAIR"));
     CHECK(select(p, {}).empty());
@@ -73,6 +73,15 @@ int main(int argc, char ** argv) {
         other.n_ctx = 131072;
         CHECK(select(other, hw).size() == expected - 2);
         other.n_ctx = p.n_ctx;
+        other.speculative.draft.n_max++;
+        CHECK(select(other, hw).size() == expected - 2);
+        other = p;
+        other.n_parallel = 2;
+        CHECK(select(other, hw).size() == expected - 2);
+        other = p;
+        other.cache_type_v = GGML_TYPE_F16;
+        CHECK(select(other, hw).size() == expected - 2);
+        other = p;
         other.speculative.types.push_back(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
         CHECK(select(other, hw).size() == expected - 2);
     }
@@ -99,9 +108,21 @@ int main(int argc, char ** argv) {
     for (const auto & key : auto_flags) {
         CHECK(common_get_env(key) == (key == "GGML_SM75_MUSE_UNIFIED" ? "0" : "1"));
     }
+    if (dense) {
+        CHECK(common_get_env("GGML_SM75_K_MMVQ_8").empty());
+        common_set_env("GGML_SM75_K_MMVQ_8", "1");
+        configure(p, hw);
+        CHECK(common_get_env("GGML_SM75_K_MMVQ_8") == "1");
+    }
+    if (local) {
+        common_set_env("GGML_SM75_NCCL_LOCAL", "0");
+        configure(p, hw);
+        CHECK(common_get_env("GGML_SM75_NCCL_LOCAL") == "0");
+    }
     p.sm75_optimizations = "off";
     CHECK(configure(p, hw) == "none");
     CHECK(common_get_env("GGML_SM75_MUSE_WALK").empty());
+    CHECK(common_get_env("GGML_SM75_K_MMVQ_8").empty());
     for (const auto & key : auto_flags) {
         CHECK(common_get_env(key).empty());
     }

@@ -5,6 +5,7 @@
 // Use exactly the paired Q8_0 Group layout from FFN32. N affects only the
 // activations, accumulators, output, and partial-sum scratch.
 #include "layout.cuh"
+#include "stream-k.cuh"
 
 namespace direct16 {
 using ffn32::Group;
@@ -13,7 +14,7 @@ using ffn32::reorder;
 constexpr int N=16;
 static_assert(sizeof(block_q8_0)==34 && sizeof(block_q8_1_mmq)==144);
 
-template<bool Fused, bool Inspect>
+template<bool Fused, bool Split, bool Inspect>
 __global__ __launch_bounds__(128,3) void gate16(
     const Group *__restrict__ weights, const int4 *__restrict__ y,
     float *__restrict__ dst, float *__restrict__ tmp, float *raw_up, float *raw_gate) {
@@ -24,15 +25,13 @@ __global__ __launch_bounds__(128,3) void gate16(
     static_assert(ggml_cuda_mmq_get_K_vram(GGML_TYPE_Q8_0,N,false,GGML_PREC_Q8)==256);
     __shared__ int4 act[2*N*9];
     const int lane=threadIdx.x, warp=threadIdx.y, t=warp*32+lane;
-    // CUDA1 splits each original 128-row tile into two 64-row CTAs
-    // without changing any of the 56 stock Stream-K boundaries.
-    const int cta=blockIdx.x/2, half_row=(blockIdx.x%2)*64;
-    const int first=Fused?0:cta*(M/128*steps)/56;
-    const int end=Fused?steps:(cta+1)*(M/128*steps)/56;
+    const muse_mmq::partition<Fused> part(M/128*steps);
+    const int first=Split ? part.first : 0;
+    const int end=Split ? part.end : steps;
     for (int begin=first;begin<end;) {
         const int it=begin/steps;
         const int stop=min(end,(it+1)*steps);
-        const int base=Fused?blockIdx.x*32:it*128+half_row;
+        const int base=Split ? it*128+part.row : blockIdx.x*(Fused?32:64);
         const Group *row=weights+(base/(Fused?8:16)+warp)*steps;
         float sum[N/8][4]={};
         for(int step=begin; step<stop; ++step) {
@@ -73,18 +72,28 @@ __global__ __launch_bounds__(128,3) void gate16(
             }
             __syncthreads();
         }
+        const bool partial=Split && stop%steps!=0;
 #pragma unroll
         for(int j=0;j<N/8;++j) {
 #pragma unroll
             for(int l=0;l<(Fused?2:4);++l) {
                 const int col=8*j+2*(lane%4)+l%2;
-                const int i=warp*(Fused?8:16)+lane/4+8*(l/2);
-                const int pos=col*M+base+i;
-                if constexpr(Fused) {
+                const int row=warp*(Fused?8:16)+lane/4+8*(l/2);
+                const int pos=col*M+base+row;
+                const int scratch=(part.block*N+col)*128+part.row+row;
+                if constexpr (Fused && Split) {
+                    if (partial) {
+                        tmp[scratch]=sum[j][l];
+                        tmp[(gridDim.x/4)*N*128+scratch]=sum[j][l+2];
+                    } else {
+                        raw_up[pos]=sum[j][l];
+                        raw_gate[pos]=sum[j][l+2];
+                    }
+                } else if constexpr (Fused) {
                     if constexpr(Inspect) {raw_up[pos]=sum[j][l]; raw_gate[pos]=sum[j][l+2];}
                     dst[pos]=ggml_cuda_op_glu_single(GGML_GLU_OP_SWIGLU,sum[j][l+2],sum[j][l],0);
-                } else if(stop%steps!=0) {
-                    tmp[(cta*N+col)*128+half_row+i]=sum[j][l];
+                } else if(partial) {
+                    tmp[scratch]=sum[j][l];
                 } else {
                     dst[pos]=sum[j][l];
                 }
@@ -98,17 +107,22 @@ __global__ __launch_bounds__(128,3) void gate16(
 }
 
 template<bool Fused,bool Inspect=false>
-void launch(cudaStream_t s,const Group *w,const int *y,void *dst,float *tmp,
+void launch(cudaStream_t s,const Group *w,const int *y,void *dst,float *tmp,int blocks,
             float *up=nullptr,float *gate=nullptr) {
-    gate16<Fused,Inspect><<<Fused?216:112,dim3(32,4),0,s>>>(
-        w,(const int4 *)y,(float *)dst,tmp,up,gate);
-    if constexpr(!Fused) {
-        constexpr int M=6144;
-        const auto one=init_fastdiv_values(1);
-        const auto cfg=ggml_cuda_mmq_get_config(GGML_TYPE_Q8_0,N,false,GGML_CUDA_CC_TURING,GGML_PREC_Q8);
-        mul_mat_q_stream_k_fixup<GGML_TYPE_Q8_0,N,false,GGML_PREC_Q8,GGML_TYPE_F32>
-            <<<dim3(56,4),dim3(32,cfg.nthreads/64),0,s>>>(nullptr,nullptr,(float *)dst,tmp,
-            init_fastdiv_values(H/32),M,N,M,one,M*N,one,M*N,one,make_uint3(0,0,0));
+    constexpr int M=Fused?6912:6144;
+    if (tmp) {
+        gate16<Fused,true,Inspect><<<blocks*muse_mmq::partition<Fused>::parts,dim3(32,4),0,s>>>(
+            w,(const int4 *)y,(float *)dst,tmp,up,gate);
+    } else {
+        gate16<Fused,false,Inspect><<<M/(Fused?32:64),dim3(32,4),0,s>>>(
+            w,(const int4 *)y,(float *)dst,nullptr,up,gate);
+        return;
+    }
+    if constexpr (Fused) {
+        muse_mmq::finish<M,N>(s,blocks,up,tmp);
+        muse_mmq::finish<M,N>(s,blocks,gate,tmp+blocks*N*128);
+    } else {
+        muse_mmq::finish<M,N>(s,blocks,(float *)dst,tmp);
     }
 }
 }
